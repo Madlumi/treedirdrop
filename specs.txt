@@ -1,0 +1,65 @@
+specs.txt
+
+**Goal**
+A fast folder-only visual sorter.
+Drag files from Thunar into the app, drop onto a folder rectangle, app moves files there.
+Only folders are displayed.
+
+**UI**
+Top bar:
+- back button
+- settings toggle (overwrite)
+- editable root path
+- open terminal button
+- editable depth number
+
+Main area:
+- nested rectangles representing folder tree from root path
+- depth-limited expansion
+- slice-and-dice layout
+- 2px padding
+- folder name rendered at top of each rectangle when space allows
+- hover outline is 3px white
+
+Bottom bar:
+- hovered full path
+- transient status text for scans and moves
+
+**Model**
+- folders only, no files in the model
+- weight(node) = 1 + sum(weight(child))
+
+**Scanning**
+- threaded directory scan so UI never blocks
+- cancel current scan when a new scan starts
+- progress indicator while scanning
+- do not follow symlinks
+
+**Navigation**
+- click folder rectangle to zoom into it
+- back button returns to previous root (cached tree)
+
+**Drop action**
+- drop onto hovered folder, move each dropped item there
+- move uses rename() when possible
+- if rename fails due to cross-filesystem, copy + fsync + delete
+
+**Collision policy**
+Two modes:
+- overwrite ON: replace destination
+- overwrite OFF (default): dedupe-if-identical else rename with " (n)" suffix
+
+Identical check (when overwrite OFF):
+- if sizes differ: rename
+- if sizes same: prehash(first+last 64KiB), if mismatch rename
+- if prehash match: full SHA-256, if match delete source, else rename
+
+Directories:
+- never merge
+- if name collision, rename with suffix
+
+**Color**
+- stable colors from folder names
+- root boxes: HSL from name hash
+- child boxes: tinted/shifted from parent color using child name hash
+- text color picks black/white for contrast

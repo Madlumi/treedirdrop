@@ -1,0 +1,133 @@
+
+codeStyle.txt
+
+/*===============================================*/
+/*  codeStyle.txt                                */
+/*  project coding rules, naming, and structure  */
+/*===============================================*/
+
+/*-----------------------------------------------*/
+/*  philosophy                                    */
+/*-----------------------------------------------*/
+- avoid overcomplicating behaviour and code
+- boring > clever
+- ideal size for readablity is 100-200 line files, but some situations warrant mega files
+
+/*-----------------------------------------------*/
+/*  dry                                           */
+/*-----------------------------------------------*/
+- never if you can help it define an object in two places such as enum and list.
+- avoid duplicating functionallity
+
+/*-----------------------------------------------*/
+/*  locality of behaviour                         */
+/*-----------------------------------------------*/
+- keep related code physically close (types + funcs + handlers)
+- avoid cross-file code
+
+/*-----------------------------------------------*/
+/*  no magic numbers                              */
+/*-----------------------------------------------*/
+- no unexplained literals in logic
+- use named constants 
+- ok to use obvious literals like 0, 1, -1 when idiomatic
+
+/*-----------------------------------------------*/
+/*  forward declaration                           */
+/*-----------------------------------------------*/
+- define variables at top of scope, not all around file
+
+/*-----------------------------------------------*/
+/*  naming                                        */
+/*-----------------------------------------------*/
+- camelCase and never snake_case unless special circumstances warants it.
+
+/*-----------------------------------------------*/
+/*  formatting                                    */
+/*-----------------------------------------------*/
+- NEVER imply brackets, even in one line statemnts
+* GOOD: 	if(1){return 1;}
+* BAD: 		if(1)return 1;
+* BAD: 		if 1:return 1;
+
+- with only 1 inner statement and simple condition, prefer one lining the statment(returns count as 0 statements for this). examples:
+//single statement => single line
+for(int i=0;i < 10; i++){printf("hi\n");}
+//single statement + return => single line
+if(i < 10){printf("hi\n"); return 1;}
+//multi statement => multi line
+if(i < 10){
+      printf("hi\n");
+      printf("hi im statement 2 :)\n");
+      return 1;
+   }
+//complex condition => multi line
+if(i < 10 && day=="wednesday" && bool){
+	printf("hi\n"); 
+	return 1;
+}
+BAD:
+	if (u, err = url.Parse(s); err != nil) {
+		return ""
+	}
+GOOD:
+	if (u, err = url.Parse(s); err != nil) { return ""; }
+
+
+- avoid splitting statements across lines.
+BAD:
+http.SetCookie(w, &http.Cookie{
+	Name:     liCookieName,
+	Value:    "1",
+	Path:     "/",
+	HttpOnly: true,
+	SameSite: http.SameSiteLaxMode,
+})
+GOOD:
+http.SetCookie(w, &http.Cookie{ Name: liCookieName, Value: "1", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, });
+/*-----------------------------------------------*/
+/*  Language specifics                           */
+/*-----------------------------------------------*/
+Golang:
+- gofmt can gofuck itslf
+- use ';'
+- always use '()' in if statemnts
+
+
+
+/*-----------------------------------------------*/
+/*  vanity cards                                 */
+/*-----------------------------------------------*/
+all files must include vanity cards.
+all vanity card lines are exactly 49 characters wide (including /* and */, or language specific comment flag).
+closing */ must align in the same column on every card line.
+Top and bottom always '=' inner always '-'
+
+top-of-file card template:
+/*===============================================*/
+/*  <filename>                                   */
+/*  <broad description>                          */
+/*===============================================*/
+
+inner section cards
+- do not overuse them
+- for major sections (types, handlers, helpers, etc)
+- not inside functions
+- '-' border lines, never '='
+/*-----------------------------------------------*/
+/*  <section name>                               */
+/*-----------------------------------------------*/
+
+Section name:
+for simple section division use one liner:
+//-<Section name>---------------------------------
+
+end-of-file card only includes filename:
+/*===============================================*/
+/*  <filename>                                   */
+/*===============================================*/
+
+/*===============================================*/
+/*  codeStyle.txt                                */
+/*===============================================*/
+
