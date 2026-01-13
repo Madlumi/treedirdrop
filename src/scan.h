@@ -26,12 +26,24 @@ struct FolderNode {
 	Rgba bg;
 	Rgba fg;
 	Rect rect;
+	// Layout fields used by UI (pixels).
+	// cellW/cellH: preferred/assigned size (w/h)
+	// cellX/cellY: offset from parent origin
+	int cellW;
+	int cellH;
+	int cellX;
+	int cellY;
 	FolderNode **children;
 	int childCount;
 	int childCap;
 	void *labelTex;
 	int labelW;
 	int labelH;
+	// Optional thumbnail (loaded by UI)
+	void *thumbTex;
+	int thumbW;
+	int thumbH;
+	char thumbSrc[UTIL_PATH_MAX];
 };
 
 typedef struct {

@@ -88,9 +88,15 @@ static int scanDir(FolderNode *parent, int depthLimit, ScanShared *shared){
 	return 1;
 }
 
+// Leaf-count weight.
+// A "leaf" is a node with no children (either truly empty or depth-limited).
+// This makes all leaves equal area in the layout.
 static uint64_t scanWeight(FolderNode *n){
-	uint64_t w = 1;
+	if(!n){return 0;}
+	if(n->childCount <= 0){n->weight = 1; return 1;}
+	uint64_t w = 0;
 	for(int i=0;i<n->childCount;i++){w += scanWeight(n->children[i]);}
+	if(w == 0){w = 1;}
 	n->weight = w;
 	return w;
 }

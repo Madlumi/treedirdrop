@@ -25,6 +25,13 @@ float utilClampFloat(float v, float lo, float hi);
 
 uint32_t utilFnv1a32(const char *s);
 
+// MD5 hex of a string (lowercase). outHex must be >= 33 bytes.
+void utilMd5HexOfStr(const char *s, char outHex[33]);
+
+// Build a file:// URI for a path, minimal escaping (%20 for spaces).
+// out must be >= 8 + strlen(path)*3 + 1 to be safe.
+int utilFileUri(const char *absPath, char *out, size_t outCap);
+
 //-Paths-----------------------------------------
 
 const char *utilBaseName(const char *path);
@@ -54,6 +61,10 @@ int utilSha256Eq(const Sha256 *a, const Sha256 *b);
 //-Format----------------------------------------
 
 int utilFormatBytes(char *out, size_t outCap, uint64_t bytes);
+
+// Primary selection clipboard helpers (X11). Best-effort, requires xclip.
+int utilPrimarySet(const char *text);
+int utilPrimaryGet(char *out, size_t outCap);
 
 /*===============================================*/
 /*  util.h                                       */

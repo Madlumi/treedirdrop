@@ -19,12 +19,14 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 //-Move thread-----------------------------------
 
 typedef struct {
 	char src[UTIL_PATH_MAX];
 	char dstDir[UTIL_PATH_MAX];
+	int isDir;
 } MoveJob;
 
 typedef struct {
@@ -37,6 +39,9 @@ typedef struct {
 	MoveJob *jobs;
 	int count;
 	int cap;
+	int active;
+	int done;
+	int total;
 
 	int overwriteMode;
 	char status[512];
@@ -44,7 +49,7 @@ typedef struct {
 	int requestRescan;
 } MoveThread;
 
-static int moveThreadPush(MoveThread *mt, const char *src, const char *dstDir){
+static int moveThreadPush(MoveThread *mt, const char *src, const char *dstDir, int isDir){
 	pthread_mutex_lock(&mt->m);
 	if(mt->count >= mt->cap){
 		int nc = (mt->cap == 0) ? 64 : (mt->cap * 2);
@@ -55,7 +60,9 @@ static int moveThreadPush(MoveThread *mt, const char *src, const char *dstDir){
 	}
 	snprintf(mt->jobs[mt->count].src, sizeof(mt->jobs[mt->count].src), "%s", src);
 	snprintf(mt->jobs[mt->count].dstDir, sizeof(mt->jobs[mt->count].dstDir), "%s", dstDir);
+	mt->jobs[mt->count].isDir = isDir ? 1 : 0;
 	mt->count++;
+	mt->total++;
 	pthread_cond_signal(&mt->cv);
 	pthread_mutex_unlock(&mt->m);
 	return 1;
@@ -83,6 +90,7 @@ static void *moveThreadFn(void *arg){
 		MoveJob j;
 		int ok = moveThreadPop(mt, &j);
 		int ow = mt->overwriteMode;
+		mt->active = 1;
 		pthread_mutex_unlock(&mt->m);
 		if(!ok){continue;}
 
@@ -90,15 +98,26 @@ static void *moveThreadFn(void *arg){
 		if(fileopsMoveIntoDir(j.src, j.dstDir, ow, st, sizeof(st))){
 			pthread_mutex_lock(&mt->m);
 			moveThreadSetStatusLocked(mt, st, 2000);
-			mt->requestRescan = 1;
+			mt->requestRescan |= j.isDir;
+			mt->active = 0;
+			mt->done++;
 			pthread_mutex_unlock(&mt->m);
 		}
 		else{
 			pthread_mutex_lock(&mt->m);
 			moveThreadSetStatusLocked(mt, st[0] ? st : "move failed", 2500);
-			mt->requestRescan = 1;
+			mt->requestRescan |= j.isDir;
+			mt->active = 0;
+			mt->done++;
 			pthread_mutex_unlock(&mt->m);
 		}
+
+		pthread_mutex_lock(&mt->m);
+		if(mt->active == 0 && mt->count == 0 && mt->done >= mt->total){
+			mt->done = 0;
+			mt->total = 0;
+		}
+		pthread_mutex_unlock(&mt->m);
 	}
 	return NULL;
 }
@@ -113,6 +132,9 @@ static void moveThreadInit(MoveThread *mt){
 	mt->requestRescan = 0;
 	mt->status[0] = 0;
 	mt->statusTtl = 0;
+	mt->active = 0;
+	mt->done = 0;
+	mt->total = 0;
 	pthread_create(&mt->th, NULL, moveThreadFn, mt);
 }
 
@@ -150,6 +172,21 @@ static int moveThreadConsumeRescan(MoveThread *mt){
 static void moveThreadSetOverwrite(MoveThread *mt, int ow){
 	pthread_mutex_lock(&mt->m);
 	mt->overwriteMode = ow ? 1 : 0;
+	pthread_mutex_unlock(&mt->m);
+}
+
+static void moveThreadGetProgress(MoveThread *mt, int *idx, int *total){
+	if(idx){*idx = 0;}
+	if(total){*total = 0;}
+	pthread_mutex_lock(&mt->m);
+	int q = mt->count;
+	int a = mt->active ? 1 : 0;
+	int d = mt->done;
+	int t = d + q + a;
+	if(t > 0){
+		if(total){*total = t;}
+		if(idx){*idx = d + 1; if(*idx > t){*idx = t;}}
+	}
 	pthread_mutex_unlock(&mt->m);
 }
 
@@ -244,6 +281,19 @@ static void openTerminalAt(const char *path){
 	_exit(1);
 }
 
+static void openFileManagerAt(const char *path){
+	if(!path || !path[0]){path = ".";}
+	pid_t pid = fork();
+	if(pid != 0){return;}
+	execlp("thunar", "thunar", path, (char*)NULL);
+	execlp("nautilus", "nautilus", path, (char*)NULL);
+	execlp("dolphin", "dolphin", path, (char*)NULL);
+	execlp("pcmanfm", "pcmanfm", path, (char*)NULL);
+	execlp("nemo", "nemo", path, (char*)NULL);
+	execlp("xdg-open", "xdg-open", path, (char*)NULL);
+	_exit(1);
+}
+
 //-History---------------------------------------
 
 typedef struct {
@@ -292,8 +342,6 @@ static void histClear(SDL_Renderer *ren, Hist *h){
 //-Main------------------------------------------
 
 int main(int argc, char **argv){
-	(void)argc;
-	(void)argv;
 
 	if(SDL_Init(SDL_INIT_VIDEO) != 0){fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1;}
 	if(TTF_Init() != 0){fprintf(stderr, "TTF_Init: %s\n", TTF_GetError()); return 1;}
@@ -309,12 +357,15 @@ int main(int argc, char **argv){
 	TTF_SetFontHinting(font, TTF_HINTING_MONO);
 
 	UiState ui;
-	uiInit(&ui, ren, font);
+	uiInit(&ui, win, ren, font);
 
 	char root[UTIL_PATH_MAX];
-	const char *home = getenv("HOME");
-	if(home && home[0]){snprintf(root, sizeof(root), "%s", home);} 
-	else{getcwd(root, sizeof(root));}
+	if(argc > 1 && argv[1] && argv[1][0] && argv[1][0] != '-'){
+		snprintf(root, sizeof(root), "%s", argv[1]);
+	}
+	else{
+		getcwd(root, sizeof(root));
+	}
 	int depth = 3;
 	uiSetRootAndDepth(&ui, root, depth);
 
@@ -338,7 +389,9 @@ int main(int argc, char **argv){
 			if(ev.type == SDL_DROPFILE){
 				char *p = ev.drop.file;
 				const char *dst = (ui.hovered && ui.hovered->path[0]) ? ui.hovered->path : root;
-				moveThreadPush(&mover, p, dst);
+				struct stat st;
+				int isDir = (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+				moveThreadPush(&mover, p, dst, isDir);
 				SDL_free(p);
 				uiSetStatus(&ui, "queued", 600);
 				continue;
@@ -346,7 +399,7 @@ int main(int argc, char **argv){
 
 			UiMsg msg;
 			uiHandleEvent(&ui, tree, &ev, &msg);
-			switch(msg.type){
+				switch(msg.type){
 				case UiMsgBack: {
 					char prev[UTIL_PATH_MAX];
 					FolderTree *pt = histPop(&hist, prev, sizeof(prev));
@@ -363,12 +416,23 @@ int main(int argc, char **argv){
 					openTerminalAt(root);
 					break;
 				}
-				case UiMsgToggleOverwrite: {
-					ui.overwriteMode = ui.overwriteMode ? 0 : 1;
-					moveThreadSetOverwrite(&mover, ui.overwriteMode);
-					uiSetStatus(&ui, ui.overwriteMode ? "overwrite=ON" : "overwrite=OFF", 1200);
-					break;
-				}
+					case UiMsgOpenFileManager: {
+						openFileManagerAt(root);
+						break;
+					}
+					case UiMsgRefresh: {
+						histClear(ren, &hist);
+						if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+						scanMgrStart(&scan, root, depth);
+						uiSetStatus(&ui, "scanning", 800);
+						break;
+					}
+					case UiMsgOverwriteChanged: {
+						ui.overwriteMode = msg.value ? 1 : 0;
+						moveThreadSetOverwrite(&mover, ui.overwriteMode);
+						uiSetStatus(&ui, ui.overwriteMode ? "overwrite=ON" : "overwrite=OFF", 1200);
+						break;
+					}
 				case UiMsgCommitRoot: {
 					if(utilPathExistsDir(msg.text)){
 						histClear(ren, &hist);
@@ -403,6 +467,14 @@ int main(int argc, char **argv){
 					}
 					break;
 				}
+					case UiMsgCtxOpenTerminal: {
+						if(msg.node && msg.node->path[0]){openTerminalAt(msg.node->path);} 
+						break;
+					}
+					case UiMsgCtxOpenFileManager: {
+						if(msg.node && msg.node->path[0]){openFileManagerAt(msg.node->path);} 
+						break;
+					}
 				default: break;
 			}
 		}
@@ -422,6 +494,9 @@ int main(int argc, char **argv){
 			scanMgrStart(&scan, root, depth);
 		}
 
+		int mi=0, mtot=0;
+		moveThreadGetProgress(&mover, &mi, &mtot);
+		uiSetMoveProgress(&ui, mi, mtot);
 		uiRender(&ui, tree, scanMgrIsRunning(&scan), scanMgrFoldersSeen(&scan));
 		SDL_Delay(4);
 	}

@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <ctype.h>
 
 //-Basics----------------------------------------
 
@@ -29,6 +30,146 @@ uint32_t utilFnv1a32(const char *s){
 		h *= prime;
 	}
 	return h;
+}
+
+//-MD5------------------------------------------
+
+// Compact MD5 implementation (public domain style).
+
+typedef struct { uint32_t a,b,c,d; uint64_t bytes; uint8_t buf[64]; } Md5Ctx;
+
+static uint32_t md5F(uint32_t x, uint32_t y, uint32_t z){ return (x & y) | (~x & z); }
+static uint32_t md5G(uint32_t x, uint32_t y, uint32_t z){ return (x & z) | (y & ~z); }
+static uint32_t md5H(uint32_t x, uint32_t y, uint32_t z){ return x ^ y ^ z; }
+static uint32_t md5I(uint32_t x, uint32_t y, uint32_t z){ return y ^ (x | ~z); }
+static uint32_t md5Rol(uint32_t x, uint32_t n){ return (x << n) | (x >> (32 - n)); }
+
+static void md5Init(Md5Ctx *c){
+	c->a = 0x67452301u;
+	c->b = 0xefcdab89u;
+	c->c = 0x98badcfeu;
+	c->d = 0x10325476u;
+	c->bytes = 0;
+}
+
+static void md5Block(Md5Ctx *c, const uint8_t b[64]){
+	uint32_t x[16];
+	for(int i=0;i<16;i++){
+		x[i] = (uint32_t)b[i*4+0] | ((uint32_t)b[i*4+1] << 8) | ((uint32_t)b[i*4+2] << 16) | ((uint32_t)b[i*4+3] << 24);
+	}
+	uint32_t a=c->a, bb=c->b, cc=c->c, d=c->d;
+
+	#define STEP(f,a,b,c,d,xk,s,ti) do{ a += f(b,c,d) + x[xk] + (uint32_t)(ti); a = md5Rol(a,(s)); a += (b);}while(0)
+	// Round 1
+	STEP(md5F,a,bb,cc,d, 0, 7,0xd76aa478u); STEP(md5F,d,a,bb,cc, 1,12,0xe8c7b756u);
+	STEP(md5F,cc,d,a,bb, 2,17,0x242070dbu); STEP(md5F,bb,cc,d,a, 3,22,0xc1bdceeeu);
+	STEP(md5F,a,bb,cc,d, 4, 7,0xf57c0fafu); STEP(md5F,d,a,bb,cc, 5,12,0x4787c62au);
+	STEP(md5F,cc,d,a,bb, 6,17,0xa8304613u); STEP(md5F,bb,cc,d,a, 7,22,0xfd469501u);
+	STEP(md5F,a,bb,cc,d, 8, 7,0x698098d8u); STEP(md5F,d,a,bb,cc, 9,12,0x8b44f7afu);
+	STEP(md5F,cc,d,a,bb,10,17,0xffff5bb1u); STEP(md5F,bb,cc,d,a,11,22,0x895cd7beu);
+	STEP(md5F,a,bb,cc,d,12, 7,0x6b901122u); STEP(md5F,d,a,bb,cc,13,12,0xfd987193u);
+	STEP(md5F,cc,d,a,bb,14,17,0xa679438eu); STEP(md5F,bb,cc,d,a,15,22,0x49b40821u);
+	// Round 2
+	STEP(md5G,a,bb,cc,d, 1, 5,0xf61e2562u); STEP(md5G,d,a,bb,cc, 6, 9,0xc040b340u);
+	STEP(md5G,cc,d,a,bb,11,14,0x265e5a51u); STEP(md5G,bb,cc,d,a, 0,20,0xe9b6c7aau);
+	STEP(md5G,a,bb,cc,d, 5, 5,0xd62f105du); STEP(md5G,d,a,bb,cc,10, 9,0x02441453u);
+	STEP(md5G,cc,d,a,bb,15,14,0xd8a1e681u); STEP(md5G,bb,cc,d,a, 4,20,0xe7d3fbc8u);
+	STEP(md5G,a,bb,cc,d, 9, 5,0x21e1cde6u); STEP(md5G,d,a,bb,cc,14, 9,0xc33707d6u);
+	STEP(md5G,cc,d,a,bb, 3,14,0xf4d50d87u); STEP(md5G,bb,cc,d,a, 8,20,0x455a14edu);
+	STEP(md5G,a,bb,cc,d,13, 5,0xa9e3e905u); STEP(md5G,d,a,bb,cc, 2, 9,0xfcefa3f8u);
+	STEP(md5G,cc,d,a,bb, 7,14,0x676f02d9u); STEP(md5G,bb,cc,d,a,12,20,0x8d2a4c8au);
+	// Round 3
+	STEP(md5H,a,bb,cc,d, 5, 4,0xfffa3942u); STEP(md5H,d,a,bb,cc, 8,11,0x8771f681u);
+	STEP(md5H,cc,d,a,bb,11,16,0x6d9d6122u); STEP(md5H,bb,cc,d,a,14,23,0xfde5380cu);
+	STEP(md5H,a,bb,cc,d, 1, 4,0xa4beea44u); STEP(md5H,d,a,bb,cc, 4,11,0x4bdecfa9u);
+	STEP(md5H,cc,d,a,bb, 7,16,0xf6bb4b60u); STEP(md5H,bb,cc,d,a,10,23,0xbebfbc70u);
+	STEP(md5H,a,bb,cc,d,13, 4,0x289b7ec6u); STEP(md5H,d,a,bb,cc, 0,11,0xeaa127fau);
+	STEP(md5H,cc,d,a,bb, 3,16,0xd4ef3085u); STEP(md5H,bb,cc,d,a, 6,23,0x04881d05u);
+	STEP(md5H,a,bb,cc,d, 9, 4,0xd9d4d039u); STEP(md5H,d,a,bb,cc,12,11,0xe6db99e5u);
+	STEP(md5H,cc,d,a,bb,15,16,0x1fa27cf8u); STEP(md5H,bb,cc,d,a, 2,23,0xc4ac5665u);
+	// Round 4
+	STEP(md5I,a,bb,cc,d, 0, 6,0xf4292244u); STEP(md5I,d,a,bb,cc, 7,10,0x432aff97u);
+	STEP(md5I,cc,d,a,bb,14,15,0xab9423a7u); STEP(md5I,bb,cc,d,a, 5,21,0xfc93a039u);
+	STEP(md5I,a,bb,cc,d,12, 6,0x655b59c3u); STEP(md5I,d,a,bb,cc, 3,10,0x8f0ccc92u);
+	STEP(md5I,cc,d,a,bb,10,15,0xffeff47du); STEP(md5I,bb,cc,d,a, 1,21,0x85845dd1u);
+	STEP(md5I,a,bb,cc,d, 8, 6,0x6fa87e4fu); STEP(md5I,d,a,bb,cc,15,10,0xfe2ce6e0u);
+	STEP(md5I,cc,d,a,bb, 6,15,0xa3014314u); STEP(md5I,bb,cc,d,a,13,21,0x4e0811a1u);
+	STEP(md5I,a,bb,cc,d, 4, 6,0xf7537e82u); STEP(md5I,d,a,bb,cc,11,10,0xbd3af235u);
+	STEP(md5I,cc,d,a,bb, 2,15,0x2ad7d2bbu); STEP(md5I,bb,cc,d,a, 9,21,0xeb86d391u);
+	#undef STEP
+
+	c->a += a;
+	c->b += bb;
+	c->c += cc;
+	c->d += d;
+}
+
+static void md5Update(Md5Ctx *c, const uint8_t *data, size_t len){
+	size_t i = (size_t)(c->bytes & 63u);
+	c->bytes += (uint64_t)len;
+	for(size_t p=0;p<len;p++){
+		c->buf[i++] = data[p];
+		if(i == 64){md5Block(c, c->buf); i = 0;}
+	}
+}
+
+static void md5Final(Md5Ctx *c, uint8_t out[16]){
+	uint64_t bits = c->bytes * 8ull;
+	size_t i = (size_t)(c->bytes & 63u);
+	c->buf[i++] = 0x80;
+	if(i > 56){
+		while(i < 64){c->buf[i++] = 0;}
+		md5Block(c, c->buf);
+		i = 0;
+	}
+	while(i < 56){c->buf[i++] = 0;}
+	for(int k=0;k<8;k++){
+		c->buf[56 + k] = (uint8_t)((bits >> (8*k)) & 0xffu);
+	}
+	md5Block(c, c->buf);
+	uint32_t st[4] = { c->a, c->b, c->c, c->d };
+	for(int j=0;j<4;j++){
+		out[j*4+0] = (uint8_t)(st[j] & 0xffu);
+		out[j*4+1] = (uint8_t)((st[j] >> 8) & 0xffu);
+		out[j*4+2] = (uint8_t)((st[j] >> 16) & 0xffu);
+		out[j*4+3] = (uint8_t)((st[j] >> 24) & 0xffu);
+	}
+}
+
+void utilMd5HexOfStr(const char *s, char outHex[33]){
+	if(!outHex){return;}
+	outHex[0] = 0;
+	if(!s){s = "";}
+	Md5Ctx c; md5Init(&c);
+	md5Update(&c, (const uint8_t*)s, strlen(s));
+	uint8_t d[16]; md5Final(&c, d);
+	static const char *hx = "0123456789abcdef";
+	for(int i=0;i<16;i++){
+		outHex[i*2+0] = hx[(d[i] >> 4) & 0xF];
+		outHex[i*2+1] = hx[d[i] & 0xF];
+	}
+	outHex[32] = 0;
+}
+
+int utilFileUri(const char *absPath, char *out, size_t outCap){
+	if(!out || outCap == 0){return 0;}
+	out[0] = 0;
+	if(!absPath || absPath[0] != '/'){return 0;}
+	const char *pfx = "file://";
+	size_t need = strlen(pfx) + 1;
+	for(const char *p = absPath; *p; p++){
+		need += (*p == ' ') ? 3 : 1;
+	}
+	if(need > outCap){return 0;}
+	size_t k = 0;
+	memcpy(out, pfx, strlen(pfx));
+	k += strlen(pfx);
+	for(const char *p = absPath; *p; p++){
+		if(*p == ' '){out[k++] = '%'; out[k++] = '2'; out[k++] = '0';}
+		else{out[k++] = *p;}
+	}
+	out[k] = 0;
+	return 1;
 }
 
 static uint64_t utilFnv1a64Bytes(const uint8_t *buf, size_t len){
@@ -351,6 +492,31 @@ int utilFormatBytes(char *out, size_t outCap, uint64_t bytes){
 	while(v >= 1024.0 && u < (int)utilArrLen(units)-1){v /= 1024.0; u++;}
 	if(u == 0){return snprintf(out, outCap, "%llu %s", (unsigned long long)bytes, units[u]) > 0;}
 	return snprintf(out, outCap, "%.2f %s", v, units[u]) > 0;
+}
+
+//-Primary selection (X11)----------------------
+
+int utilPrimarySet(const char *text){
+	if(!text){text = "";}
+	FILE *p = popen("xclip -selection primary -i 2>/dev/null", "w");
+	if(!p){return 0;}
+	fwrite(text, 1, strlen(text), p);
+	int rc = pclose(p);
+	return (rc == 0) ? 1 : 0;
+}
+
+int utilPrimaryGet(char *out, size_t outCap){
+	if(!out || outCap == 0){return 0;}
+	out[0] = 0;
+	FILE *p = popen("xclip -selection primary -o 2>/dev/null", "r");
+	if(!p){return 0;}
+	size_t n = fread(out, 1, outCap - 1, p);
+	out[n] = 0;
+	int rc = pclose(p);
+	if(rc != 0){out[0] = 0; return 0;}
+	// Trim trailing newlines
+	while(n > 0 && (out[n-1] == '\n' || out[n-1] == '\r')){out[n-1] = 0; n--;}
+	return (n > 0) ? 1 : 1;
 }
 
 /*===============================================*/
