@@ -3,6 +3,8 @@
 /*  folder-only box sorter (SDL2)                */
 /*===============================================*/
 
+#define FOLDERBOX_VERSION "1.1.4"
+
 #define _GNU_SOURCE
 
 #include <SDL2/SDL.h>
@@ -12,6 +14,7 @@
 #include "scan.h"
 #include "fileops.h"
 #include "util.h"
+#include "embedded_font.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +50,32 @@ typedef struct {
 	char status[512];
 	uint32_t statusTtl;
 	int requestRescan;
+
+	// Completed destination paths for the last batch (newline separated)
+	char *batchPaths;
+	size_t batchLen;
+	size_t batchCap;
+	int batchReady;
 } MoveThread;
+
+static void moveThreadAppendPathLocked(MoveThread *mt, const char *p){
+	if(!p || !p[0]){return;}
+	size_t pl = strlen(p);
+	size_t extra = pl + (mt->batchLen ? 1 : 0);
+	size_t need = mt->batchLen + extra + 1;
+	if(need > mt->batchCap){
+		size_t nc = (mt->batchCap == 0) ? 1024 : mt->batchCap;
+		while(nc < need){nc *= 2;}
+		char *nb = (char*)realloc(mt->batchPaths, nc);
+		if(!nb){return;}
+		mt->batchPaths = nb;
+		mt->batchCap = nc;
+	}
+	if(mt->batchLen && mt->batchPaths){mt->batchPaths[mt->batchLen++] = '\n';}
+	memcpy(mt->batchPaths + mt->batchLen, p, pl);
+	mt->batchLen += pl;
+	mt->batchPaths[mt->batchLen] = 0;
+}
 
 static int moveThreadPush(MoveThread *mt, const char *src, const char *dstDir, int isDir){
 	pthread_mutex_lock(&mt->m);
@@ -95,27 +123,17 @@ static void *moveThreadFn(void *arg){
 		if(!ok){continue;}
 
 		char st[512];
-		if(fileopsMoveIntoDir(j.src, j.dstDir, ow, st, sizeof(st))){
-			pthread_mutex_lock(&mt->m);
-			moveThreadSetStatusLocked(mt, st, 2000);
-			mt->requestRescan |= j.isDir;
-			mt->active = 0;
-			mt->done++;
-			pthread_mutex_unlock(&mt->m);
-		}
-		else{
-			pthread_mutex_lock(&mt->m);
-			moveThreadSetStatusLocked(mt, st[0] ? st : "move failed", 2500);
-			mt->requestRescan |= j.isDir;
-			mt->active = 0;
-			mt->done++;
-			pthread_mutex_unlock(&mt->m);
-		}
-
+		char final[UTIL_PATH_MAX];
+		int deduped = 0;
+		int okMove = fileopsMoveIntoDirEx(j.src, j.dstDir, ow, st, sizeof(st), final, sizeof(final), &deduped);
 		pthread_mutex_lock(&mt->m);
+		moveThreadSetStatusLocked(mt, st[0] ? st : (okMove ? "moved" : "move failed"), okMove ? 2000 : 2500);
+		if(okMove && final[0]){moveThreadAppendPathLocked(mt, final);} 
+		mt->requestRescan |= j.isDir;
+		mt->active = 0;
+		mt->done++;
 		if(mt->active == 0 && mt->count == 0 && mt->done >= mt->total){
-			mt->done = 0;
-			mt->total = 0;
+			mt->batchReady = 1;
 		}
 		pthread_mutex_unlock(&mt->m);
 	}
@@ -147,6 +165,7 @@ static void moveThreadDestroy(MoveThread *mt){
 	pthread_mutex_destroy(&mt->m);
 	pthread_cond_destroy(&mt->cv);
 	free(mt->jobs);
+	free(mt->batchPaths);
 }
 
 static int moveThreadConsumeStatus(MoveThread *mt, char *out, size_t outCap){
@@ -167,6 +186,30 @@ static int moveThreadConsumeRescan(MoveThread *mt){
 	if(mt->requestRescan){r = 1; mt->requestRescan = 0;}
 	pthread_mutex_unlock(&mt->m);
 	return r;
+}
+
+static int moveThreadTryTakeBatchPaths(MoveThread *mt, char **outText){
+	if(outText){*outText = NULL;}
+	int ok = 0;
+	pthread_mutex_lock(&mt->m);
+	if(mt->batchReady){
+		if(outText){
+			if(mt->batchPaths && mt->batchLen){
+				*outText = strdup(mt->batchPaths);
+			}
+			else{
+				*outText = strdup("");
+			}
+		}
+		mt->batchReady = 0;
+		mt->done = 0;
+		mt->total = 0;
+		mt->batchLen = 0;
+		if(mt->batchPaths){mt->batchPaths[0] = 0;}
+		ok = 1;
+	}
+	pthread_mutex_unlock(&mt->m);
+	return ok;
 }
 
 static void moveThreadSetOverwrite(MoveThread *mt, int ow){
@@ -265,13 +308,37 @@ static void scanMgrDestroy(ScanMgr *sm){
 
 //-Terminal--------------------------------------
 
+static void shellQuote(const char *in, char *out, size_t outCap){
+	if(!out || outCap == 0){return;}
+	out[0] = 0;
+	if(!in){in = "";}
+	// single-quote shell escaping: wrap in '...', and escape embedded ' as '\''
+	size_t oi = 0;
+	#define APPEND_CH(ch) do{ if(oi + 1 < outCap){out[oi++] = (ch);} }while(0)
+	APPEND_CH('\'');
+	for(const char *p = in; *p; p++){
+		if(*p == '\''){
+			const char *esc = "'\\''"; // end quote, escape quote, reopen
+			for(const char *e = esc; *e; e++){APPEND_CH(*e);} 
+		}
+		else{
+			APPEND_CH(*p);
+		}
+	}
+	APPEND_CH('\'');
+	APPEND_CH(0);
+	#undef APPEND_CH
+}
+
 static void openTerminalAt(const char *path){
 	pid_t pid = fork();
 	if(pid != 0){return;}
 	const char *sh = getenv("SHELL");
 	if(!sh){sh = "bash";}
-	char cmd[UTIL_PATH_MAX + 128];
-	snprintf(cmd, sizeof(cmd), "cd '%s' 2>/dev/null || cd; exec %s", path, sh);
+	char q[UTIL_PATH_MAX * 2];
+	shellQuote(path, q, sizeof(q));
+	char cmd[UTIL_PATH_MAX * 2 + 128];
+	snprintf(cmd, sizeof(cmd), "cd %s 2>/dev/null || cd; exec %s", q, sh);
 
 	execlp("x-terminal-emulator", "x-terminal-emulator", "-e", "sh", "-lc", cmd, (char*)NULL);
 	execlp("xterm", "xterm", "-e", "sh", "-lc", cmd, (char*)NULL);
@@ -347,17 +414,38 @@ int main(int argc, char **argv){
 	if(TTF_Init() != 0){fprintf(stderr, "TTF_Init: %s\n", TTF_GetError()); return 1;}
 	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
 
-	SDL_Window *win = SDL_CreateWindow("folderbox", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1000, 700, SDL_WINDOW_RESIZABLE);
+	char title[64];
+	snprintf(title, sizeof(title), "folderbox %s", FOLDERBOX_VERSION);
+	SDL_Window *win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1000, 700, SDL_WINDOW_RESIZABLE);
 	if(!win){fprintf(stderr, "window: %s\n", SDL_GetError()); return 1;}
 	SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
 	if(!ren){fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1;}
 
-	TTF_Font *font = TTF_OpenFont("res/font/Mx437_EverexME_5x8.ttf", 12);
-	if(!font){fprintf(stderr, "font missing: %s\n", TTF_GetError()); return 1;}
+	SDL_RWops *font_rw = SDL_RWFromConstMem(embedded_font_ttf, (int)embedded_font_ttf_size);
+	if(!font_rw){fprintf(stderr, "font rw: %s\n", SDL_GetError()); return 1;}
+	TTF_Font *font = TTF_OpenFontRW(font_rw, 1, 8);
+	if(!font){fprintf(stderr, "font open: %s\n", TTF_GetError()); return 1;}
 	TTF_SetFontHinting(font, TTF_HINTING_MONO);
 
 	UiState ui;
 	uiInit(&ui, win, ren, font);
+
+	// prefs
+	UtilPrefs prefs;
+	utilPrefsLoad(&prefs);
+	ui.overwriteMode = prefs.overwriteMode;
+	ui.thumbMode = (UiThumbMode)prefs.thumbMode;
+	ui.nameBg = prefs.nameBg;
+	ui.copyMovedClipboard = prefs.copyMovedClipboard;
+	ui.copyMovedPrimary = prefs.copyMovedPrimary;
+	UiAction acts[UTIL_MAX_ACTIONS];
+	int actCount = prefs.actionCount;
+	if(actCount > UTIL_MAX_ACTIONS){actCount = UTIL_MAX_ACTIONS;}
+	for(int i=0;i<actCount;i++){
+		snprintf(acts[i].label, sizeof(acts[i].label), "%s", prefs.actions[i].label);
+		snprintf(acts[i].cmd, sizeof(acts[i].cmd), "%s", prefs.actions[i].cmd);
+	}
+	uiSetActions(&ui, acts, actCount);
 
 	char root[UTIL_PATH_MAX];
 	if(argc > 1 && argv[1] && argv[1][0] && argv[1][0] != '-'){
@@ -375,6 +463,7 @@ int main(int argc, char **argv){
 
 	MoveThread mover;
 	moveThreadInit(&mover);
+	moveThreadSetOverwrite(&mover, ui.overwriteMode);
 
 	FolderTree *tree = NULL;
 	Hist hist = {0};
@@ -471,12 +560,52 @@ int main(int argc, char **argv){
 						if(msg.node && msg.node->path[0]){openTerminalAt(msg.node->path);} 
 						break;
 					}
-					case UiMsgCtxOpenFileManager: {
-						if(msg.node && msg.node->path[0]){openFileManagerAt(msg.node->path);} 
-						break;
+				case UiMsgCtxOpenFileManager: {
+					if(msg.node && msg.node->path[0]){openFileManagerAt(msg.node->path);} 
+					break;
+				}
+				case UiMsgCtxAction: {
+					const char *where = (msg.node && msg.node->path[0]) ? msg.node->path : root;
+					int idx = msg.value;
+					if(idx >= 0 && idx < prefs.actionCount){
+						const char *cmd = prefs.actions[idx].cmd;
+						if(cmd && cmd[0]){ 
+							pid_t pid = fork();
+							if(pid == 0){
+								char q[UTIL_PATH_MAX * 2];
+								shellQuote(where, q, sizeof(q));
+								char line[1024];
+								snprintf(line, sizeof(line), "cd %s 2>/dev/null || exit 1; %s", q, cmd);
+								execlp("sh", "sh", "-lc", line, (char*)NULL);
+								_exit(1);
+							}
+						}
 					}
+					break;
+				}
+				case UiMsgMkdir: {
+					char st[512];
+					if(fileopsMkdirInDir(msg.text, msg.text2, st, sizeof(st))){
+						uiSetStatus(&ui, "made folder", 1200);
+						if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+						scanMgrStart(&scan, root, depth);
+					}
+					else{
+						uiSetStatus(&ui, st[0] ? st : "mkdir failed", 2000);
+					}
+					break;
+				}
 				default: break;
 			}
+		}
+
+		if(uiConsumePrefsDirty(&ui)){
+			prefs.overwriteMode = ui.overwriteMode;
+			prefs.thumbMode = (int)ui.thumbMode;
+			prefs.nameBg = ui.nameBg;
+			prefs.copyMovedClipboard = ui.copyMovedClipboard;
+			prefs.copyMovedPrimary = ui.copyMovedPrimary;
+			utilPrefsSave(&prefs);
 		}
 
 		FolderTree *nt = scanMgrTryTake(&scan);
@@ -494,6 +623,15 @@ int main(int argc, char **argv){
 			scanMgrStart(&scan, root, depth);
 		}
 
+		char *batch = NULL;
+		if(moveThreadTryTakeBatchPaths(&mover, &batch)){
+			if(batch && batch[0]){
+				if(ui.copyMovedClipboard){SDL_SetClipboardText(batch);} 
+				if(ui.copyMovedPrimary){utilPrimarySet(batch);} 
+			}
+			free(batch);
+		}
+
 		int mi=0, mtot=0;
 		moveThreadGetProgress(&mover, &mi, &mtot);
 		uiSetMoveProgress(&ui, mi, mtot);
@@ -509,6 +647,7 @@ int main(int argc, char **argv){
 	if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
 	histClear(ren, &hist);
 	moveThreadDestroy(&mover);
+	utilPrefsFree(&prefs);
 	uiDestroy(&ui);
 	TTF_CloseFont(font);
 	SDL_DestroyRenderer(ren);
