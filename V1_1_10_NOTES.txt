@@ -1,0 +1,36 @@
+folderbox v1.1.10 notes
+
+Favorites
+- Top bar: Favorites button opens a left-side Favorites panel.
+- Click a favorite to jump to that folder and auto-close the panel.
+- Right click a favorite entry to remove it.
+- Bottom of panel: "add this folder" adds the current root to favorites.
+- Favorites persist in the global prefs file.
+
+Folder search highlight (type-to-highlight)
+- When the window is focused, typing any text starts a live highlight mode.
+- Case-insensitive substring match against full folder path and visible name.
+- Matching boxes are highlighted visually (no filtering, just highlighting).
+- Bottom-right shows the current query in a small box: [query]
+- Esc clears the query.
+- Starting a drag-drop into the main area also clears the query.
+
+Hide dotfolders
+- Setting toggle: hide folders that start with '.'
+- Applies during scanning and layout (dotfolders are not added to the tree).
+
+Config / per-folder overrides
+- Global config lives under: ~/.config/folderbox/
+- Per-folder overrides are stored under: ~/.config/folderbox/folders/
+  keyed by the root folder.
+- "For this folder" (meta) toggle switches between reading/writing:
+  global prefs vs per-folder prefs for the current root.
+
+Tree refresh correctness
+- If you mkdir/rmdir while inside a folder then navigate back up,
+  the view is forced to rescan so you don't see stale trees.
+
+Thumbnails
+- Uses cached thumbnails under ~/.cache/thumbnails/* when present.
+- Best-effort requests thumbnails via the system thumbnailer when missing.
+- Fallback loads PNGs directly when no cache exists (PNG only).

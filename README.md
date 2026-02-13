@@ -1,5 +1,7 @@
 # folderbox
 
+Version: 1.1.43
+
 Folder-only visual sorter.
 
 ## Build

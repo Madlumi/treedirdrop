@@ -3,7 +3,7 @@
 /*  folder-only box sorter (SDL2)                */
 /*===============================================*/
 
-#define FOLDERBOX_VERSION "1.1.4"
+#define FOLDERBOX_VERSION "1.1.45"
 
 #define _GNU_SOURCE
 
@@ -421,11 +421,15 @@ int main(int argc, char **argv){
 	SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
 	if(!ren){fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1;}
 
-	SDL_RWops *font_rw = SDL_RWFromConstMem(embedded_font_ttf, (int)embedded_font_ttf_size);
-	if(!font_rw){fprintf(stderr, "font rw: %s\n", SDL_GetError()); return 1;}
-	TTF_Font *font = TTF_OpenFontRW(font_rw, 1, 8);
-	if(!font){fprintf(stderr, "font open: %s\n", TTF_GetError()); return 1;}
+	// Embedded font only, so the binary is portable and doesn't depend on CWD.
+	TTF_Font *font = NULL;
+	SDL_RWops *rw = SDL_RWFromConstMem(embedded_font_ttf, (int)embedded_font_ttf_len);
+	if(rw){
+		font = TTF_OpenFontRW(rw, 1, 8);
+	}
+	if(!font){fprintf(stderr, "font missing: %s\n", TTF_GetError()); return 1;}
 	TTF_SetFontHinting(font, TTF_HINTING_MONO);
+	TTF_SetFontKerning(font, 0);
 
 	UiState ui;
 	uiInit(&ui, win, ren, font);
@@ -446,16 +450,31 @@ int main(int argc, char **argv){
 		snprintf(acts[i].cmd, sizeof(acts[i].cmd), "%s", prefs.actions[i].cmd);
 	}
 	uiSetActions(&ui, acts, actCount);
+	uiSetFavorites(&ui, prefs.favorites, prefs.favoriteThumbs, prefs.favoriteCount);
 
-	char root[UTIL_PATH_MAX];
-	if(argc > 1 && argv[1] && argv[1][0] && argv[1][0] != '-'){
-		snprintf(root, sizeof(root), "%s", argv[1]);
-	}
-	else{
-		getcwd(root, sizeof(root));
-	}
-	int depth = 3;
-	uiSetRootAndDepth(&ui, root, depth);
+	
+char root[UTIL_PATH_MAX];
+getcwd(root, sizeof(root));
+int depth = 3;
+
+// args: first non-flag arg is root path, optional -d/--depth N
+for(int i=1;i<argc;i++){
+    const char *a = argv[i];
+    if(!a || !a[0]){continue;}
+    if(strcmp(a, "-d") == 0 || strcmp(a, "--depth") == 0){
+        if(i+1 < argc){
+            depth = atoi(argv[i+1]);
+            depth = utilClampInt(depth, 1, 64);
+            i++;
+        }
+        continue;
+    }
+    if(a[0] != '-'){
+        snprintf(root, sizeof(root), "%s", a);
+    }
+}
+
+uiSetRootAndDepth(&ui, root, depth);
 
 	ScanMgr scan;
 	scanMgrInit(&scan);
@@ -477,7 +496,7 @@ int main(int argc, char **argv){
 
 			if(ev.type == SDL_DROPFILE){
 				char *p = ev.drop.file;
-				const char *dst = (ui.hovered && ui.hovered->path[0]) ? ui.hovered->path : root;
+				const char *dst = (ui.dropPath[0]) ? ui.dropPath : ((ui.hovered && ui.hovered->path[0]) ? ui.hovered->path : root);
 				struct stat st;
 				int isDir = (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
 				moveThreadPush(&mover, p, dst, isDir);
@@ -493,7 +512,7 @@ int main(int argc, char **argv){
 					char prev[UTIL_PATH_MAX];
 					FolderTree *pt = histPop(&hist, prev, sizeof(prev));
 					if(pt){
-						if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
+						if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
 						tree = pt;
 						snprintf(root, sizeof(root), "%s", prev);
 						uiSetRootAndDepth(&ui, root, depth);
@@ -501,17 +520,57 @@ int main(int argc, char **argv){
 					}
 					break;
 				}
+
+case UiMsgUpDir: {
+	// go to parent directory, push history so Back returns
+	char parent[UTIL_PATH_MAX];
+	if(!utilPathParent(root, parent, sizeof(parent))){break;}
+	if(strcmp(parent, root) == 0){break;}
+	histPush(&hist, tree, root);
+	tree = NULL;
+	snprintf(root, sizeof(root), "%s", parent);
+	uiSetRootAndDepth(&ui, root, depth);
+	scanMgrStart(&scan, root, depth);
+	uiSetStatus(&ui, "scanning", 800);
+	break;
+}
+case UiMsgClone: {
+	const char *where = (msg.node && msg.node->path[0]) ? msg.node->path : root;
+	char exe[UTIL_PATH_MAX];
+	if(!utilSelfExePath(exe, sizeof(exe))){snprintf(exe, sizeof(exe), "folderbox");}
+	char d[16]; snprintf(d, sizeof(d), "%d", depth);
+	pid_t pid = fork();
+	if(pid == 0){
+		execl(exe, exe, where, "--depth", d, (char*)NULL);
+		_exit(1);
+	}
+	break;
+}
 				case UiMsgOpenTerminal: {
 					openTerminalAt(root);
 					break;
 				}
+
+case UiMsgClonePath: {
+    const char *where = msg.text[0] ? msg.text : root;
+    char exe[UTIL_PATH_MAX];
+    if(!utilSelfExePath(exe, sizeof(exe))){snprintf(exe, sizeof(exe), "folderbox");}
+    char d[16]; snprintf(d, sizeof(d), "%d", depth);
+    pid_t pid = fork();
+    if(pid == 0){
+        execl(exe, exe, where, "--depth", d, (char*)NULL);
+        _exit(1);
+    }
+    break;
+}
+
 					case UiMsgOpenFileManager: {
 						openFileManagerAt(root);
 						break;
 					}
 					case UiMsgRefresh: {
 						histClear(ren, &hist);
-						if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+						if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
 						scanMgrStart(&scan, root, depth);
 						uiSetStatus(&ui, "scanning", 800);
 						break;
@@ -527,7 +586,7 @@ int main(int argc, char **argv){
 						histClear(ren, &hist);
 						snprintf(root, sizeof(root), "%s", msg.text);
 						uiSetRootAndDepth(&ui, root, depth);
-						if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+						if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
 						scanMgrStart(&scan, root, depth);
 						uiSetStatus(&ui, "scanning", 1000);
 					}
@@ -536,11 +595,32 @@ int main(int argc, char **argv){
 					}
 					break;
 				}
-				case UiMsgCommitDepth: {
+				
+			case UiMsgFavGo: {
+				if(utilPathExistsDir(msg.text)){
+					histClear(ren, &hist);
+					snprintf(root, sizeof(root), "%s", msg.text);
+					uiSetRootAndDepth(&ui, root, depth);
+					if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+					scanMgrStart(&scan, root, depth);
+					uiSetStatus(&ui, "scanning", 1000);
+				}
+				else{uiSetStatus(&ui, "bad path", 1500);}
+				break;
+			}
+			case UiMsgFavAdd: {
+				uiSetStatus(&ui, "fav added", 900);
+				break;
+			}
+			case UiMsgFavRemove: {
+				uiSetStatus(&ui, "fav removed", 900);
+				break;
+			}
+case UiMsgCommitDepth: {
 					histClear(ren, &hist);
 					depth = msg.value;
 					uiSetRootAndDepth(&ui, root, depth);
-					if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+					if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
 					scanMgrStart(&scan, root, depth);
 					uiSetStatus(&ui, "scanning", 1000);
 					break;
@@ -572,14 +652,26 @@ int main(int argc, char **argv){
 						if(cmd && cmd[0]){ 
 							pid_t pid = fork();
 							if(pid == 0){
-								char q[UTIL_PATH_MAX * 2];
-								shellQuote(where, q, sizeof(q));
-								char line[1024];
-								snprintf(line, sizeof(line), "cd %s 2>/dev/null || exit 1; %s", q, cmd);
-								execlp("sh", "sh", "-lc", line, (char*)NULL);
+								if(chdir(where) != 0){_exit(1);}
+								execlp("sh", "sh", "-lc", cmd, (char*)NULL);
 								_exit(1);
 							}
 						}
+					}
+					break;
+				}
+				case UiMsgRmdir: {
+					if(!msg.node || !msg.node->path[0]){break;}
+					char st[256];
+					if(rmdir(msg.node->path) == 0){
+						uiSetStatus(&ui, "removed folder", 1200);
+						// tree changed, rescan
+						if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+						scanMgrStart(&scan, root, depth);
+					}
+					else{
+						snprintf(st, sizeof(st), "rmdir failed: %s", strerror(errno));
+						uiSetStatus(&ui, st, 2000);
 					}
 					break;
 				}
@@ -587,7 +679,7 @@ int main(int argc, char **argv){
 					char st[512];
 					if(fileopsMkdirInDir(msg.text, msg.text2, st, sizeof(st))){
 						uiSetStatus(&ui, "made folder", 1200);
-						if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+						if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
 						scanMgrStart(&scan, root, depth);
 					}
 					else{
@@ -605,12 +697,14 @@ int main(int argc, char **argv){
 			prefs.nameBg = ui.nameBg;
 			prefs.copyMovedClipboard = ui.copyMovedClipboard;
 			prefs.copyMovedPrimary = ui.copyMovedPrimary;
+			prefs.favoriteCount = ui.favCount;
+			for(int i=0;i<ui.favCount && i<UTIL_MAX_FAVORITES;i++){snprintf(prefs.favorites[i], sizeof(prefs.favorites[i]), "%s", ui.favorites[i]);}
 			utilPrefsSave(&prefs);
 		}
 
 		FolderTree *nt = scanMgrTryTake(&scan);
 		if(nt){
-			if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
+			if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
 			tree = nt;
 			uiMarkLayoutDirty(&ui);
 			uiSetStatus(&ui, "ready", 500);
@@ -619,7 +713,7 @@ int main(int argc, char **argv){
 		char st[512];
 		if(moveThreadConsumeStatus(&mover, st, sizeof(st))){uiSetStatus(&ui, st, 2500);} 
 		if(moveThreadConsumeRescan(&mover) && !scanMgrIsRunning(&scan)){
-			if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
+			if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree); tree = NULL;}
 			scanMgrStart(&scan, root, depth);
 		}
 
@@ -628,6 +722,16 @@ int main(int argc, char **argv){
 			if(batch && batch[0]){
 				if(ui.copyMovedClipboard){SDL_SetClipboardText(batch);} 
 				if(ui.copyMovedPrimary){utilPrimarySet(batch);} 
+				// Best-effort: request thumbnails for moved image files so folders populate faster.
+				for(char *p = batch; *p; ){
+					char *e = strchr(p, '\n');
+					if(e){*e = 0;}
+					if(p[0] == '/'){
+						utilThumbRequest(p, 1);
+					}
+					if(!e){break;}
+					p = e + 1;
+				}
 			}
 			free(batch);
 		}
@@ -641,10 +745,10 @@ int main(int argc, char **argv){
 
 	scanMgrStop(&scan);
 	FolderTree *late = scanMgrTryTake(&scan);
-	if(late){uiFreeTreeTextures(ren, late); scanFreeTree(late);} 
+	if(late){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, late); scanFreeTree(late);} 
 	scanMgrDestroy(&scan);
 
-	if(tree){uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
+	if(tree){uiOnTreeInvalidated(&ui); uiFreeTreeTextures(ren, tree); scanFreeTree(tree);} 
 	histClear(ren, &hist);
 	moveThreadDestroy(&mover);
 	utilPrefsFree(&prefs);

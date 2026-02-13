@@ -43,7 +43,11 @@ struct FolderNode {
 	void *thumbTex;
 	int thumbW;
 	int thumbH;
+	int thumbQueued;
+	int thumbRequested;
+	uint32_t thumbRetryAtMs;
 	char thumbSrc[UTIL_PATH_MAX];
+	char thumbCand[UTIL_PATH_MAX];
 };
 
 typedef struct {

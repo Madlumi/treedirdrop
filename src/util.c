@@ -10,9 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <ctype.h>
@@ -156,17 +158,28 @@ int utilFileUri(const char *absPath, char *out, size_t outCap){
 	out[0] = 0;
 	if(!absPath || absPath[0] != '/'){return 0;}
 	const char *pfx = "file://";
-	size_t need = strlen(pfx) + 1;
-	for(const char *p = absPath; *p; p++){
-		need += (*p == ' ') ? 3 : 1;
-	}
-	if(need > outCap){return 0;}
-	size_t k = 0;
-	memcpy(out, pfx, strlen(pfx));
-	k += strlen(pfx);
-	for(const char *p = absPath; *p; p++){
-		if(*p == ' '){out[k++] = '%'; out[k++] = '2'; out[k++] = '0';}
-		else{out[k++] = *p;}
+	// Thumbnail cache uses MD5(file-uri). URI must be percent-encoded.
+	// Encode everything except ALPHA / DIGIT / "-" / "." / "_" / "~" and '/'.
+	static const char *hx = "0123456789ABCDEF";
+	size_t pfxLen = strlen(pfx);
+	if(pfxLen + 1 >= outCap){return 0;}
+	memcpy(out, pfx, pfxLen);
+	size_t k = pfxLen;
+	for(const unsigned char *p = (const unsigned char*)absPath; *p; p++){
+		unsigned char c = *p;
+		int unreserved =
+			(c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+		if(unreserved){
+			if(k + 1 >= outCap){return 0;}
+			out[k++] = (char)c;
+		}
+		else{
+			if(k + 3 >= outCap){return 0;}
+			out[k++] = '%';
+			out[k++] = hx[(c >> 4) & 0xF];
+			out[k++] = hx[c & 0xF];
+		}
 	}
 	out[k] = 0;
 	return 1;
@@ -214,6 +227,40 @@ int utilPathExistsDir(const char *path){
 	struct stat st;
 	if(stat(path, &st) != 0){return 0;}
 	return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+
+int utilPathParent(const char *p, char *out, int outsz){
+    if(!p || !p[0] || !out || outsz <= 0){return 0;}
+    char tmp[UTIL_PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", p);
+    int len = (int)strlen(tmp);
+    while(len > 1 && tmp[len-1] == '/'){tmp[len-1] = 0; len--;}
+    if(strcmp(tmp, "/") == 0){
+        snprintf(out, outsz, "/");
+        return 1;
+    }
+    char *slash = strrchr(tmp, '/');
+    if(!slash){
+        snprintf(out, outsz, "/");
+        return 1;
+    }
+    if(slash == tmp){
+        snprintf(out, outsz, "/");
+        return 1;
+    }
+    *slash = 0;
+    if(tmp[0] == 0){snprintf(out, outsz, "/");}
+    else{snprintf(out, outsz, "%s", tmp);}
+    return 1;
+}
+
+int utilSelfExePath(char *out, int outsz){
+    if(!out || outsz <= 2){return 0;}
+    ssize_t n = readlink("/proc/self/exe", out, (size_t)outsz - 1);
+    if(n <= 0){return 0;}
+    out[n] = 0;
+    return 1;
 }
 
 int utilPathExistsAny(const char *path){
@@ -285,9 +332,10 @@ Hsl utilRootColorFromName(const char *name){
 
 Hsl utilChildColorFromName(Hsl parent, const char *name){
 	uint32_t h = utilFnv1a32(name);
-	int dh = (int)((h % 61u)) - 30;
-	int ds = (int)(((h >> 8) % 21u)) - 10;
-	int dl = (int)(((h >> 16) % 21u)) - 10;
+	// Slightly higher deviation so subfolders look less "samey".
+	int dh = (int)((h % 91u)) - 45;
+	int ds = (int)(((h >> 8) % 31u)) - 15;
+	int dl = (int)(((h >> 16) % 31u)) - 15;
 	Hsl out;
 	out.h = parent.h + (float)dh;
 	if(out.h < 0.0f){out.h += 360.0f;}
@@ -519,6 +567,287 @@ int utilPrimaryGet(char *out, size_t outCap){
 	return (n > 0) ? 1 : 1;
 }
 
+
+//-Thumbnailer request----------------------------
+
+static int utilHasExt(const char *p, const char *ext){
+	if(!p || !ext){return 0;}
+	size_t pl = strlen(p);
+	size_t el = strlen(ext);
+	if(pl < el){return 0;}
+	return strcasecmp(p + (pl - el), ext) == 0;
+}
+
+const char *utilGuessMimeFromPath(const char *path){
+	if(!path){return NULL;}
+	if(utilHasExt(path, ".png")) return "image/png";
+	if(utilHasExt(path, ".jpg") || utilHasExt(path, ".jpeg")) return "image/jpeg";
+	if(utilHasExt(path, ".webp")) return "image/webp";
+	if(utilHasExt(path, ".gif")) return "image/gif";
+	if(utilHasExt(path, ".bmp")) return "image/bmp";
+	return NULL;
+}
+
+static void utilSpawnDetached(char *const argv[]){
+	pid_t pid = fork();
+	if(pid != 0){	// parent (or error)
+		if(pid > 0){
+			// Reap the intermediate child so we don't leak zombies.
+			int st = 0;
+			(void)waitpid(pid, &st, 0);
+		}
+		return;
+	}
+	// child
+	pid_t pid2 = fork();
+	if(pid2 < 0){_exit(1);} 
+	if(pid2 > 0){_exit(0);} // intermediate exits, grandchild continues
+	setsid();
+	// Best effort: redirect stdio to /dev/null
+	int fd = open("/dev/null", O_RDWR);
+	if(fd >= 0){
+		dup2(fd, 0);
+		dup2(fd, 1);
+		dup2(fd, 2);
+		if(fd > 2){close(fd);} 
+	}
+	execvp(argv[0], argv);
+	_exit(1);
+}
+
+int utilThumbRequest(const char *absPath, int urgent){
+	if(!absPath || absPath[0] != '/') return 0;
+	const char *mime = utilGuessMimeFromPath(absPath);
+	if(!mime) return 0;
+	char uri[UTIL_PATH_MAX * 2];
+	if(!utilFileUri(absPath, uri, sizeof(uri))) return 0;
+
+	// Example (shell):
+	// gdbus call --session --dest org.freedesktop.thumbnails.Thumbnailer1
+	//   --object-path /org/freedesktop/thumbnails/Thumbnailer1
+	//   --method org.freedesktop.thumbnails.Thumbnailer1.Queue "['uri']" "['mime']" normal background 0
+	char uris[UTIL_PATH_MAX * 2 + 8];
+	char mimes[128];
+	if(snprintf(uris, sizeof(uris), "['%s']", uri) <= 0) return 0;
+	if(snprintf(mimes, sizeof(mimes), "['%s']", mime) <= 0) return 0;
+	const char *sched = urgent ? "foreground" : "background";
+	char *argv[] = {
+		(char*)"gdbus",
+		(char*)"call",
+		(char*)"--session",
+		(char*)"--dest",
+		(char*)"org.freedesktop.thumbnails.Thumbnailer1",
+		(char*)"--object-path",
+		(char*)"/org/freedesktop/thumbnails/Thumbnailer1",
+		(char*)"--method",
+		(char*)"org.freedesktop.thumbnails.Thumbnailer1.Queue",
+		uris,
+		mimes,
+		(char*)"normal",
+		(char*)sched,
+		(char*)"0",
+		NULL
+	};
+	utilSpawnDetached(argv);
+	return 1;
+}
+
+
+
+//-Prefs----------------------------------------
+
+static void utilPrefsSetDefaults(UtilPrefs *p){
+    memset(p, 0, sizeof(*p));
+    p->overwriteMode = 0;
+    p->thumbMode = 1; // leaf
+    p->nameBg = 0;
+    p->copyMovedClipboard = 1;
+    p->copyMovedPrimary = 0;
+    p->actionCount = 0;
+    // default action
+    snprintf(p->actions[p->actionCount].label, sizeof(p->actions[p->actionCount].label), "sxiv *");
+    snprintf(p->actions[p->actionCount].cmd, sizeof(p->actions[p->actionCount].cmd), "sxiv *");
+    p->actionCount = 1;
+}
+
+static int utilMkdirOne(const char *path){
+    if(!path || !path[0]){return 0;}
+    if(mkdir(path, 0755) == 0){return 1;}
+    if(errno == EEXIST){return 1;}
+    return 0;
+}
+
+static int utilMkdirp(const char *path){
+    if(!path || !path[0]){return 0;}
+    char tmp[UTIL_PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t n = strlen(tmp);
+    if(n == 0){return 0;}
+    if(tmp[n-1] == '/'){tmp[n-1] = 0;}
+    for(char *s = tmp + 1; *s; s++){
+        if(*s == '/'){
+            *s = 0;
+            if(!utilMkdirOne(tmp)){return 0;}
+            *s = '/';
+        }
+    }
+    return utilMkdirOne(tmp);
+}
+
+int utilPrefsPath(char *out, size_t outCap){
+    if(!out || outCap == 0){return 0;}
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char base[UTIL_PATH_MAX];
+    if(xdg && xdg[0]){snprintf(base, sizeof(base), "%s", xdg);} 
+    else if(home && home[0]){snprintf(base, sizeof(base), "%s/.config", home);} 
+    else{return 0;}
+    char dir[UTIL_PATH_MAX];
+    if(!utilJoinPath(dir, sizeof(dir), base, "folderbox")){return 0;}
+    if(!utilMkdirp(dir)){
+        // still try to return path
+    }
+    if(!utilJoinPath(out, outCap, dir, "prefs.txt")){return 0;}
+    return 1;
+}
+
+static void utilTrim(char *s){
+    if(!s){return;}
+    // left
+    char *p = s;
+    while(*p && isspace((unsigned char)*p)) p++;
+    if(p != s){memmove(s, p, strlen(p)+1);} 
+    // right
+    size_t n = strlen(s);
+    while(n > 0 && isspace((unsigned char)s[n-1])){s[n-1] = 0; n--;}
+}
+
+static int utilStrEq(const char *a, const char *b){
+    if(!a || !b){return 0;}
+    return strcmp(a,b) == 0;
+}
+
+int utilPrefsSave(const UtilPrefs *p){
+    if(!p){return 0;}
+    char path[UTIL_PATH_MAX];
+    if(!utilPrefsPath(path, sizeof(path))){return 0;}
+    FILE *f = fopen(path, "w");
+    if(!f){return 0;}
+    fprintf(f, "overwrite=%d\n", p->overwriteMode ? 1 : 0);
+    const char *tm = (p->thumbMode == 0) ? "none" : (p->thumbMode == 2) ? "all" : "leaf";
+    fprintf(f, "thumbs=%s\n", tm);
+    fprintf(f, "name_bg=%d\n", p->nameBg ? 1 : 0);
+    fprintf(f, "copy_moved_clipboard=%d\n", p->copyMovedClipboard ? 1 : 0);
+    fprintf(f, "copy_moved_primary=%d\n", p->copyMovedPrimary ? 1 : 0);
+    for(int i=0;i<p->favoriteCount;i++){
+        if(p->favorites[i][0]){if(p->favoriteThumbs[i][0]){fprintf(f, "favorite=%s|%s\n", p->favorites[i], p->favoriteThumbs[i]);}
+        else{fprintf(f, "favorite=%s\n", p->favorites[i]);}}
+    }
+    for(int i=0;i<p->actionCount;i++){
+        fprintf(f, "action=%s|%s\n", p->actions[i].label, p->actions[i].cmd);
+    }
+    fclose(f);
+    return 1;
+}
+
+int utilPrefsLoad(UtilPrefs *out){
+    if(!out){return 0;}
+    utilPrefsSetDefaults(out);
+    char path[UTIL_PATH_MAX];
+    if(!utilPrefsPath(path, sizeof(path))){return 0;}
+    FILE *f = fopen(path, "r");
+    if(!f){
+        // create default
+        utilPrefsSave(out);
+        return 1;
+    }
+    char line[1024];
+    out->actionCount = 0;
+    out->favoriteCount = 0;
+    
+	for(int i=0;i<UTIL_MAX_FAVORITES;i++){out->favorites[i][0]=0; out->favoriteThumbs[i][0]=0;}
+while(fgets(line, sizeof(line), f)){
+        utilTrim(line);
+        if(!line[0] || line[0] == '#'){continue;}
+        char *eq = strchr(line, '=');
+        if(!eq){continue;}
+        *eq = 0;
+        char *key = line;
+        char *val = eq + 1;
+        utilTrim(key); utilTrim(val);
+        if(utilStrEq(key, "overwrite")){
+            out->overwriteMode = atoi(val) ? 1 : 0;
+        }
+        else if(utilStrEq(key, "thumbs")){
+            if(utilStrEq(val, "none")) out->thumbMode = 0;
+            else if(utilStrEq(val, "all")) out->thumbMode = 2;
+            else out->thumbMode = 1;
+        }
+        else if(utilStrEq(key, "name_bg")){
+            out->nameBg = atoi(val) ? 1 : 0;
+        }
+        else if(utilStrEq(key, "copy_moved_clipboard")){
+            out->copyMovedClipboard = atoi(val) ? 1 : 0;
+        }
+        else if(utilStrEq(key, "copy_moved_primary")){
+            out->copyMovedPrimary = atoi(val) ? 1 : 0;
+        }
+        else if(utilStrEq(key, "favorite")){
+        if(out->favoriteCount >= UTIL_MAX_FAVORITES){continue;}
+        if(!val[0]){continue;}
+
+        char pathVal[UTIL_PATH_MAX]; char thumbVal[UTIL_PATH_MAX];
+        pathVal[0]=0; thumbVal[0]=0;
+        const char *bar = strchr(val, '|');
+        if(bar){
+            size_t a = (size_t)(bar - val);
+            if(a >= sizeof(pathVal)) a = sizeof(pathVal)-1;
+            memcpy(pathVal, val, a); pathVal[a]=0;
+            snprintf(thumbVal, sizeof(thumbVal), "%s", bar+1);
+        }else{
+            snprintf(pathVal, sizeof(pathVal), "%s", val);
+        }
+        utilTrim(pathVal); utilTrim(thumbVal);
+
+        // de-dupe by path
+        int dup = 0;
+        for(int i=0;i<out->favoriteCount;i++){
+            if(strcmp(out->favorites[i], pathVal) == 0){dup = 1; break;}
+        }
+        if(dup){continue;}
+        snprintf(out->favorites[out->favoriteCount], sizeof(out->favorites[out->favoriteCount]), "%s", pathVal);
+        if(thumbVal[0]){snprintf(out->favoriteThumbs[out->favoriteCount], sizeof(out->favoriteThumbs[out->favoriteCount]), "%s", thumbVal);}
+        out->favoriteCount++;
+    }
+        else if(utilStrEq(key, "action")){
+            if(out->actionCount >= UTIL_MAX_ACTIONS){continue;}
+            char *bar = strchr(val, '|');
+            if(!bar){continue;}
+            *bar = 0;
+            char *label = val;
+            char *cmd = bar + 1;
+            utilTrim(label); utilTrim(cmd);
+            if(!label[0] || !cmd[0]){continue;}
+            snprintf(out->actions[out->actionCount].label, sizeof(out->actions[out->actionCount].label), "%s", label);
+            snprintf(out->actions[out->actionCount].cmd, sizeof(out->actions[out->actionCount].cmd), "%s", cmd);
+            out->actionCount++;
+        }
+    }
+    fclose(f);
+    if(out->actionCount == 0){
+        // ensure sxiv default
+        snprintf(out->actions[0].label, sizeof(out->actions[0].label), "sxiv *");
+        snprintf(out->actions[0].cmd, sizeof(out->actions[0].cmd), "sxiv *");
+        out->actionCount = 1;
+    }
+    return 1;
+}
 /*===============================================*/
 /*  util.c                                       */
 /*===============================================*/
+
+void utilPrefsFree(UtilPrefs *p){
+    // currently no dynamic allocations, keep for API symmetry
+    if(!p){return;}
+    memset(p, 0, sizeof(*p));
+}

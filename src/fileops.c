@@ -182,9 +182,14 @@ static int fileopsSameFile(const char *a, const char *b){
 
 //-Public----------------------------------------
 
-int fileopsMoveIntoDir(const char *srcPath, const char *destDir, int overwriteMode, char *status, size_t statusCap){
-	if(status && statusCap > 0){status[0] = 0;}
-	if(!srcPath || !destDir){return 0;}
+int fileopsMoveIntoDirEx(const char *srcPath, const char *destDir, int overwriteMode,
+    char *status, size_t statusCap,
+    char *outFinalPath, size_t outFinalCap,
+    int *outDeduped){
+    if(status && statusCap > 0){status[0] = 0;}
+    if(outFinalPath && outFinalCap > 0){outFinalPath[0] = 0;}
+    if(outDeduped){*outDeduped = 0;}
+    if(!srcPath || !destDir){return 0;}
 	if(!utilPathExistsDir(destDir)){
 		if(status){snprintf(status, statusCap, "dest not a dir");}
 		return 0;
@@ -206,11 +211,12 @@ int fileopsMoveIntoDir(const char *srcPath, const char *destDir, int overwriteMo
 		destExists = 0;
 	}
 
-	if(!destExists){
-		if(fileopsMoveRenameOrCopy(srcPath, destPath)){
-			if(status){snprintf(status, statusCap, "moved -> %s", destDir);}
-			return 1;
-		}
+    if(!destExists){
+        if(fileopsMoveRenameOrCopy(srcPath, destPath)){
+            if(status){snprintf(status, statusCap, "moved -> %s", destDir);} 
+            if(outFinalPath){snprintf(outFinalPath, outFinalCap, "%s", destPath);} 
+            return 1;
+        }
 		if(status){snprintf(status, statusCap, "move failed: %s", strerror(errno));}
 		return 0;
 	}
@@ -221,10 +227,11 @@ int fileopsMoveIntoDir(const char *srcPath, const char *destDir, int overwriteMo
 			if(status){snprintf(status, statusCap, "no unique name");}
 			return 0;
 		}
-		if(fileopsMoveRenameOrCopy(srcPath, unique)){
-			if(status){snprintf(status, statusCap, "moved (renamed)");}
-			return 1;
-		}
+        if(fileopsMoveRenameOrCopy(srcPath, unique)){
+            if(status){snprintf(status, statusCap, "moved (renamed)");}
+            if(outFinalPath){snprintf(outFinalPath, outFinalCap, "%s", unique);} 
+            return 1;
+        }
 		if(status){snprintf(status, statusCap, "dir move failed");}
 		return 0;
 	}
@@ -236,19 +243,22 @@ int fileopsMoveIntoDir(const char *srcPath, const char *destDir, int overwriteMo
 			if(status){snprintf(status, statusCap, "no unique name");}
 			return 0;
 		}
-		if(fileopsMoveRenameOrCopy(srcPath, unique)){
-			if(status){snprintf(status, statusCap, "moved (renamed)");}
-			return 1;
-		}
+        if(fileopsMoveRenameOrCopy(srcPath, unique)){
+            if(status){snprintf(status, statusCap, "moved (renamed)");}
+            if(outFinalPath){snprintf(outFinalPath, outFinalCap, "%s", unique);} 
+            return 1;
+        }
 		if(status){snprintf(status, statusCap, "move failed");}
 		return 0;
 	}
 
-	if(fileopsSameFile(srcPath, destPath)){
-		if(unlink(srcPath) == 0){
-			if(status){snprintf(status, statusCap, "deduped");}
-			return 1;
-		}
+    if(fileopsSameFile(srcPath, destPath)){
+        if(unlink(srcPath) == 0){
+            if(status){snprintf(status, statusCap, "deduped");}
+            if(outFinalPath){snprintf(outFinalPath, outFinalCap, "%s", destPath);} 
+            if(outDeduped){*outDeduped = 1;}
+            return 1;
+        }
 		if(status){snprintf(status, statusCap, "dedupe unlink failed");}
 		return 0;
 	}
@@ -258,12 +268,42 @@ int fileopsMoveIntoDir(const char *srcPath, const char *destDir, int overwriteMo
 		if(status){snprintf(status, statusCap, "no unique name");}
 		return 0;
 	}
-	if(fileopsMoveRenameOrCopy(srcPath, unique)){
-		if(status){snprintf(status, statusCap, "moved (renamed)");}
-		return 1;
-	}
+    if(fileopsMoveRenameOrCopy(srcPath, unique)){
+        if(status){snprintf(status, statusCap, "moved (renamed)");}
+        if(outFinalPath){snprintf(outFinalPath, outFinalCap, "%s", unique);} 
+        return 1;
+    }
 	if(status){snprintf(status, statusCap, "move failed");}
-	return 0;
+    return 0;
+}
+
+int fileopsMoveIntoDir(const char *srcPath, const char *destDir, int overwriteMode, char *status, size_t statusCap){
+    return fileopsMoveIntoDirEx(srcPath, destDir, overwriteMode, status, statusCap, NULL, 0, NULL);
+}
+
+int fileopsMkdirInDir(const char *parentDir, const char *name, char *status, size_t statusCap){
+    if(status && statusCap > 0){status[0] = 0;}
+    if(!parentDir || !parentDir[0] || !name || !name[0]){if(status){snprintf(status, statusCap, "bad name");} return 0;}
+    // no path separators
+    for(const char *p=name; *p; p++){
+        if(*p == '/' || *p == '\\'){if(status){snprintf(status, statusCap, "bad name");} return 0;}
+    }
+    if(!utilPathExistsDir(parentDir)){if(status){snprintf(status, statusCap, "parent missing");} return 0;}
+    char dst[UTIL_PATH_MAX];
+    if(!utilJoinPath(dst, sizeof(dst), parentDir, name)){
+        if(status){snprintf(status, statusCap, "path too long");}
+        return 0;
+    }
+    if(utilPathExistsAny(dst)){
+        if(status){snprintf(status, statusCap, "exists");}
+        return 0;
+    }
+    if(mkdir(dst, 0755) == 0){
+        if(status){snprintf(status, statusCap, "made");}
+        return 1;
+    }
+    if(status){snprintf(status, statusCap, "mkdir failed");}
+    return 0;
 }
 
 /*===============================================*/

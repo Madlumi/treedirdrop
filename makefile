@@ -22,7 +22,7 @@ LDFLAGS=$(SDL_LIBS) -lSDL2_ttf -lpthread -lm
 endif
 
 BIN=folderbox
-SRC=src/main.c src/ui.c src/scan.c src/fileops.c src/util.c src/embedded_font.c
+SRC=src/main.c src/ui.c src/scan.c src/fileops.c src/util.c src/embedded_font.c src/embedded_icons.c
 
 all: $(BIN)
 
