@@ -1,9 +1,0 @@
-folderbox v1.1.14 notes
-
-Fixes
-- Favorites panel no longer auto-closes when adding a folder or selecting a favorite. It only toggles via the Favorites button.
-- Pixel font rendering: UI no longer scales text textures (clip only). This fixes stretched text in buttons like "add this folder".
-- Top bar icons: fav/clone icons are rendered from embedded PNGs.
-
-Reminder
-- Keep notes updated when behavior changes (favorites, thumbnails, input, config).

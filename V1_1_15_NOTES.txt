@@ -1,7 +1,0 @@
-folderbox v1.1.15 notes
-
-Fixes
-- Favorites panel no longer closes on click/add due to event fall-through. Clicks inside the panel are consumed.
-- Fav/Clone icons: loaded from embedded PNG bytes and rendered in top bar (tinted 0x00ff00).
-- Pixel font: text rendering remains clip-only, no scaling.
-
