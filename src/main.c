@@ -3,7 +3,8 @@
 /*  folder-only box sorter (SDL2)                */
 /*===============================================*/
 
-#define FOLDERBOX_VERSION "1.1.45"
+#define FOLDERBOX_VERSION "1.0.0"
+#define APP_NAME "TreeDirDrop"
 
 #define _GNU_SOURCE
 
@@ -415,7 +416,7 @@ int main(int argc, char **argv){
 	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
 
 	char title[64];
-	snprintf(title, sizeof(title), "folderbox %s", FOLDERBOX_VERSION);
+	snprintf(title, sizeof(title), "%s %s", APP_NAME, FOLDERBOX_VERSION);
 	SDL_Window *win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1000, 700, SDL_WINDOW_RESIZABLE);
 	if(!win){fprintf(stderr, "window: %s\n", SDL_GetError()); return 1;}
 	SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
@@ -537,7 +538,7 @@ case UiMsgUpDir: {
 case UiMsgClone: {
 	const char *where = (msg.node && msg.node->path[0]) ? msg.node->path : root;
 	char exe[UTIL_PATH_MAX];
-	if(!utilSelfExePath(exe, sizeof(exe))){snprintf(exe, sizeof(exe), "folderbox");}
+	if(!utilSelfExePath(exe, sizeof(exe))){snprintf(exe, sizeof(exe), "treedirdrop");}
 	char d[16]; snprintf(d, sizeof(d), "%d", depth);
 	pid_t pid = fork();
 	if(pid == 0){
@@ -554,7 +555,7 @@ case UiMsgClone: {
 case UiMsgClonePath: {
     const char *where = msg.text[0] ? msg.text : root;
     char exe[UTIL_PATH_MAX];
-    if(!utilSelfExePath(exe, sizeof(exe))){snprintf(exe, sizeof(exe), "folderbox");}
+	if(!utilSelfExePath(exe, sizeof(exe))){snprintf(exe, sizeof(exe), "treedirdrop");}
     char d[16]; snprintf(d, sizeof(d), "%d", depth);
     pid_t pid = fork();
     if(pid == 0){

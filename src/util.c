@@ -703,7 +703,7 @@ int utilPrefsPath(char *out, size_t outCap){
     else if(home && home[0]){snprintf(base, sizeof(base), "%s/.config", home);} 
     else{return 0;}
     char dir[UTIL_PATH_MAX];
-    if(!utilJoinPath(dir, sizeof(dir), base, "folderbox")){return 0;}
+    if(!utilJoinPath(dir, sizeof(dir), base, "treedirdrop")){return 0;}
     if(!utilMkdirp(dir)){
         // still try to return path
     }

@@ -8,6 +8,8 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 
+#include <stdint.h>
+
 #include "scan.h"
 #include "util.h"
 
@@ -125,6 +127,9 @@ typedef struct {
 	Rect nameBgToggle;
 	Rect copyMovedClipToggle;
 	Rect copyMovedPrimToggle;
+	// settings: license links (computed in layout)
+	Rect licItem[8];
+	int licItemCount;
 
 	// favorites menu
 	int favoritesOpen;
@@ -205,6 +210,13 @@ typedef struct {
 	int layoutDirty;
 	int prefsDirty;
 	int treeGen;
+
+	// tooltips
+	uint32_t tipId;
+	uint32_t tipSince;
+	Rect tipAnchor;
+	char tipTitle[128];
+	char tipDesc[256];
 } UiState;
 
 void uiInit(UiState *ui, SDL_Window *win, SDL_Renderer *ren, TTF_Font *font);

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <stdint.h>
 #include <math.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -175,6 +176,86 @@ static void uiDrawTextClip(SDL_Renderer *ren, SDL_Texture *t, int x, int y, int 
 	SDL_RenderCopy(ren, t, &src, &dst);
 }
 
+// simple word-wrapped text renderer (clipped to rect). optional underline per rendered line.
+static void uiDrawWrappedText(SDL_Renderer *ren, TTF_Font *font, const char *txt, Rgba c, Rect r, int fontH, int underline){
+	if(!txt || !txt[0] || r.w <= 2 || r.h <= 2){return;}
+	SDL_Rect prev;
+	SDL_RenderGetClipRect(ren, &prev);
+	int hadClip = SDL_RenderIsClipEnabled(ren);
+	SDL_Rect clip = (SDL_Rect){ r.x, r.y, r.w, r.h };
+	SDL_RenderSetClipRect(ren, &clip);
+
+	char line[512];
+	char word[256];
+	int y = r.y;
+	const char *p = txt;
+	line[0] = 0;
+
+	while(*p){
+		// read next word (space-delimited)
+		while(*p == ' '){p++;}
+		if(!*p){break;}
+		int wi = 0;
+		while(*p && *p != ' ' && wi < (int)sizeof(word)-1){word[wi++] = *p++;}
+		word[wi] = 0;
+
+		char cand[512];
+		if(line[0]){
+			snprintf(cand, sizeof(cand), "%s %s", line, word);
+		}else{
+			snprintf(cand, sizeof(cand), "%s", word);
+		}
+
+		int tw = 0, th = 0;
+		SDL_Texture *t = uiMakeText(ren, font, cand, c, &tw, &th);
+		if(t && tw > r.w){
+			SDL_DestroyTexture(t);
+			// flush current line
+			if(line[0]){
+				SDL_Texture *lt = uiMakeText(ren, font, line, c, &tw, &th);
+				if(lt){
+					uiDrawTextClip(ren, lt, r.x, y, r.w, r.h - (y - r.y));
+					SDL_DestroyTexture(lt);
+					if(underline){
+						SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+						int ux2 = r.x + tw;
+						if(ux2 > r.x + r.w){ux2 = r.x + r.w;}
+						SDL_RenderDrawLine(ren, r.x, y + fontH - 1, ux2, y + fontH - 1);
+					}
+				}
+				y += fontH + 1;
+				if(y + fontH > r.y + r.h){break;}
+			}
+			// start new line with word
+			snprintf(line, sizeof(line), "%s", word);
+		}else{
+			if(t){SDL_DestroyTexture(t);} // cand fits, keep building
+			snprintf(line, sizeof(line), "%s", cand);
+		}
+	}
+
+	if(y + fontH <= r.y + r.h && line[0]){
+		int tw = 0, th = 0;
+		SDL_Texture *lt = uiMakeText(ren, font, line, c, &tw, &th);
+		if(lt){
+			uiDrawTextClip(ren, lt, r.x, y, r.w, r.h - (y - r.y));
+			SDL_DestroyTexture(lt);
+			if(underline){
+				SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+				int ux2 = r.x + tw;
+				if(ux2 > r.x + r.w){ux2 = r.x + r.w;}
+				SDL_RenderDrawLine(ren, r.x, y + fontH - 1, ux2, y + fontH - 1);
+			}
+		}
+	}
+
+	if(hadClip){
+		SDL_RenderSetClipRect(ren, &prev);
+	}else{
+		SDL_RenderSetClipRect(ren, NULL);
+	}
+}
+
 static void uiDrawBtnGreen(SDL_Renderer *ren, Rect r, int hot, Rgba border){
 	uiDrawFill(ren, r, hot ? (Rgba){0,40,0,255} : (Rgba){0,0,0,255});
 	uiDrawRect(ren, r, border);
@@ -191,6 +272,93 @@ static void uiDrawIconTint(SDL_Renderer *ren, SDL_Texture *tex, Rect r, Rgba tin
 	SDL_RenderCopy(ren, tex, NULL, &dst);
 	SDL_SetTextureColorMod(tex, 255,255,255);
 	SDL_SetTextureAlphaMod(tex, 255);
+}
+
+//-Tooltips--------------------------------------
+
+typedef struct {
+	uint32_t id;
+	Rect anchor;
+	char title[128];
+	char desc[256];
+} UiTip;
+
+static void uiTipClear(UiTip *t){
+	if(!t){return;}
+	t->id = 0;
+	t->anchor = (Rect){0,0,0,0};
+	t->title[0] = 0;
+	t->desc[0] = 0;
+}
+
+static void uiTipSet(UiTip *t, uint32_t id, Rect anchor, const char *title, const char *desc){
+	if(!t){return;}
+	t->id = id;
+	t->anchor = anchor;
+	snprintf(t->title, sizeof(t->title), "%s", title ? title : "");
+	snprintf(t->desc, sizeof(t->desc), "%s", desc ? desc : "");
+}
+
+static void uiOpenUrl(const char *url){
+	if(!url || !url[0]){return;}
+	char cmd[768];
+	// best-effort, detach
+	snprintf(cmd, sizeof(cmd), "xdg-open '%s' >/dev/null 2>&1 &", url);
+	(void)system(cmd);
+}
+
+static void uiTipSyncState(UiState *ui, const UiTip *cand, uint32_t now){
+	if(!ui){return;}
+	uint32_t cid = cand ? cand->id : 0;
+	if(cid == 0){
+		ui->tipId = 0;
+		ui->tipSince = 0;
+		ui->tipTitle[0] = 0;
+		ui->tipDesc[0] = 0;
+		ui->tipAnchor = (Rect){0,0,0,0};
+		return;
+	}
+	if(ui->tipId != cid){
+		ui->tipId = cid;
+		ui->tipSince = now;
+		ui->tipAnchor = cand->anchor;
+		snprintf(ui->tipTitle, sizeof(ui->tipTitle), "%s", cand->title);
+		snprintf(ui->tipDesc, sizeof(ui->tipDesc), "%s", cand->desc);
+	}
+}
+
+static void uiTipRender(UiState *ui, uint32_t now, int mx, int my){
+	if(!ui || ui->tipId == 0){return;}
+	if(ui->tipSince == 0 || now < ui->tipSince + 200){return;}
+	const char *title = ui->tipTitle;
+	const char *desc = ui->tipDesc;
+	if(!title || !title[0]){return;}
+
+	int tw=0, th=0;
+	int dw=0, dh=0;
+	SDL_Texture *tt = uiMakeText(ui->ren, ui->font, title, (Rgba){255,255,255,255}, &tw, &th);
+	SDL_Texture *dt = NULL;
+	if(desc && desc[0]){dt = uiMakeText(ui->ren, ui->font, desc, (Rgba){200,200,200,255}, &dw, &dh);} 
+	int pad = 6;
+	int bw = tw;
+	if(dw > bw){bw = dw;}
+	int bh = th;
+	if(dt){bh += 2 + dh;}
+	bw += pad*2;
+	bh += pad*2;
+
+	int x = mx + 14;
+	int y = my + 18;
+	if(x + bw > ui->winW - 2){x = ui->winW - 2 - bw;}
+	if(y + bh > ui->winH - ui->bottomH - 2){y = ui->winH - ui->bottomH - 2 - bh;}
+	if(x < 2){x = 2;}
+	if(y < ui->topH + 2){y = ui->topH + 2;}
+
+	Rect box = (Rect){x, y, bw, bh};
+	uiDrawFill(ui->ren, box, (Rgba){0,0,0,230});
+	uiDrawRect(ui->ren, box, (Rgba){0,255,0,255});
+	if(tt){uiDrawText(ui->ren, tt, x + pad, y + pad, tw, th); SDL_DestroyTexture(tt);} 
+	if(dt){uiDrawText(ui->ren, dt, x + pad, y + pad + th + 2, dw, dh); SDL_DestroyTexture(dt);} 
 }
 
 static void uiBottomSet(SDL_Renderer *ren, TTF_Font *font, SDL_Texture **tex, int *tw, int *th, char *buf, size_t cap, const char *s){
@@ -1114,6 +1282,19 @@ static void uiUpdateLayout(UiState *ui, FolderTree *t){
 	ui->copyMovedClipToggle = (Rect){ 10, ui->topH + 120, 240, 18 };
 	ui->copyMovedPrimToggle = (Rect){ 10, ui->topH + 142, 240, 18 };
 
+	// license section (bottom of settings panel)
+	ui->licItemCount = 6;
+	int licH = ui->fontH * 2 + 2;
+	int licGap = 2;
+	int licBlockH = (ui->fontH) + 4 + ui->licItemCount * (licH + licGap); // header + items
+	int licY0 = ui->settingsPanel.y + ui->settingsPanel.h - 10 - licBlockH;
+	if(licY0 < ui->copyMovedPrimToggle.y + 24){licY0 = ui->copyMovedPrimToggle.y + 24;}
+	int ly = licY0 + ui->fontH + 4;
+	for(int i=0;i<ui->licItemCount;i++){
+		ui->licItem[i] = (Rect){ ui->settingsPanel.x + 10, ly, ui->settingsPanel.w - 20, licH };
+		ly += licH + licGap;
+	}
+
 	// favorites panel
 	ui->settingsPanel = (Rect){ 0, ui->topH, 260, ui->winH - ui->topH - ui->bottomH };
 	// list area uses rows of 18px, last row reserved for add button
@@ -1678,6 +1859,21 @@ if(ttype == 20){
 				ui->prefsDirty = 1;
 				return 1;
 			}
+			// license links
+			static const char *licUrl[] = {
+				"https://www.gnu.org/licenses/gpl-3.0.en.html",
+				"https://www.libsdl.org/license.php",
+				"https://github.com/libsdl-org/SDL_ttf/blob/main/LICENSE.txt",
+				"https://www.libpng.org/pub/png/src/libpng-LICENSE.txt",
+				"https://int10h.org/oldschool-pc-fonts/",
+				"https://creativecommons.org/licenses/by-sa/4.0/"
+			};
+			for(int i=0;i<ui->licItemCount && i < (int)(sizeof(licUrl)/sizeof(licUrl[0]));i++){
+				if(uiPtInRect(ui->licItem[i], x, y)){
+					uiOpenUrl(licUrl[i]);
+					return 1;
+				}
+			}
 		}
 
 		// focus fields
@@ -2039,6 +2235,8 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 	SDL_RenderClear(ui->ren);
 
 	uint32_t now = SDL_GetTicks();
+	UiTip tip;
+	uiTipClear(&tip);
 
 	// hover update (works even while external drag)
 	int gx=0, gy=0;
@@ -2093,6 +2291,20 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 	int hotClone = uiPtInRect(ui->cloneBtn, mx, my);
 	int hotMk = uiPtInRect(ui->mkBtn, mx, my);
 	int upDisabled = uiPathIsRoot(ui->rootBuf);
+
+	if(hotSettings){uiTipSet(&tip, 0x1001, ui->settingsBtn, "Settings", "");}
+	if(hotFav){uiTipSet(&tip, 0x1002, ui->favBtn, "Favorites", "");}
+	if(hotBack){uiTipSet(&tip, 0x1003, ui->backBtn, "Back", "");}
+	if(hotUp){uiTipSet(&tip, 0x1004, ui->upBtn, "Up Directory", "");}
+	if(hotReload){uiTipSet(&tip, 0x1005, ui->refreshBtn, "Refresh Folders", "");}
+	if(hotTerm){uiTipSet(&tip, 0x1006, ui->termBtn, "Open Terminal", "");}
+	if(hotFm){uiTipSet(&tip, 0x1007, ui->fmBtn, "Open File Manager", "");}
+	if(hotClone){uiTipSet(&tip, 0x1008, ui->cloneBtn, "Open in New Window", "Clone current root");}
+	if(hotMk){uiTipSet(&tip, 0x1009, ui->mkBtn, "New Folder", "");}
+	if(uiPtInRect(ui->rootField, mx, my)){uiTipSet(&tip, 0x1010, ui->rootField, "Root Path", "");}
+	if(uiPtInRect(ui->depthField, mx, my)){uiTipSet(&tip, 0x1011, ui->depthField, "Depth", "How many folder levels to show");}
+	if(uiPtInRect(ui->depthUp, mx, my)){uiTipSet(&tip, 0x1012, ui->depthUp, "Increase Depth", "");}
+	if(uiPtInRect(ui->depthDown, mx, my)){uiTipSet(&tip, 0x1013, ui->depthDown, "Decrease Depth", "");}
 
 	uiDrawBtnGreen(ui->ren, ui->settingsBtn, hotSettings, g);
 	uiDrawBtnGreen(ui->ren, ui->favBtn, hotFav, g);
@@ -2155,6 +2367,26 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 
 	// settings panel
 	if(ui->sidebarMode == 1){
+		if(uiPtInRect(ui->owToggle, mx, my)){uiTipSet(&tip, 0x2001, ui->owToggle, "Overwrite", "Overwrite when destination exists");}
+		if(uiPtInRect(ui->thumbNoneBtn, mx, my)){uiTipSet(&tip, 0x2002, ui->thumbNoneBtn, "Thumbnails", "Disable thumbnails");}
+		if(uiPtInRect(ui->thumbLeafBtn, mx, my)){uiTipSet(&tip, 0x2003, ui->thumbLeafBtn, "Thumbnails", "Only leaf folders");}
+		if(uiPtInRect(ui->thumbAllBtn, mx, my)){uiTipSet(&tip, 0x2004, ui->thumbAllBtn, "Thumbnails", "All folders");}
+		if(uiPtInRect(ui->nameBgToggle, mx, my)){uiTipSet(&tip, 0x2005, ui->nameBgToggle, "Folder Name Background", "Draw a dark label strip behind folder names");}
+		if(uiPtInRect(ui->copyMovedClipToggle, mx, my)){uiTipSet(&tip, 0x2006, ui->copyMovedClipToggle, "Copy Moved", "After moving, copy destination to clipboard");}
+		if(uiPtInRect(ui->copyMovedPrimToggle, mx, my)){uiTipSet(&tip, 0x2007, ui->copyMovedPrimToggle, "Copy Moved", "After moving, copy destination to primary selection");}
+		static const char *licTip[] = {
+			"TreeDirDrop 1.0.0 (GPL-3.0-or-later)",
+			"SDL2 (zlib)",
+			"SDL_ttf (zlib)",
+			"libpng License",
+			"Oldschool PC Font Pack (website)",
+			"CC BY-SA 4.0 License"
+		};
+		for(int i=0;i<ui->licItemCount && i < (int)(sizeof(licTip)/sizeof(licTip[0]));i++){
+			if(uiPtInRect(ui->licItem[i], mx, my)){
+				uiTipSet(&tip, 0x2800u + (uint32_t)i, ui->licItem[i], licTip[i], "");
+			}
+		}
 		uiDrawFill(ui->ren, ui->settingsPanel, (Rgba){0,0,0,255});
 		uiDrawRect(ui->ren, ui->settingsPanel, g);
 		// checkboxes
@@ -2167,9 +2399,9 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 		if(ui->overwriteMode){uiDrawFill(ui->ren, uiInset(cb, 2), g);}
 
 		// thumb radios
-		SDL_Texture *tn = uiMakeText(ui->ren, ui->font, "thumbs: none", g, &tw, &th);
-		SDL_Texture *tl = uiMakeText(ui->ren, ui->font, "thumbs: leaf", g, NULL, NULL);
-		SDL_Texture *ta = uiMakeText(ui->ren, ui->font, "thumbs: all", g, NULL, NULL);
+		SDL_Texture *tn = uiMakeText(ui->ren, ui->font, "thumb: none", g, &tw, &th);
+		SDL_Texture *tl = uiMakeText(ui->ren, ui->font, "thumb: leaf", g, NULL, NULL);
+		SDL_Texture *ta = uiMakeText(ui->ren, ui->font, "thumb: all", g, NULL, NULL);
 		if(tn){SDL_QueryTexture(tn, NULL, NULL, &tw, &th); uiDrawText(ui->ren, tn, ui->thumbNoneBtn.x, ui->thumbNoneBtn.y, tw, th); SDL_DestroyTexture(tn);} 
 		if(tl){SDL_QueryTexture(tl, NULL, NULL, &tw, &th); uiDrawText(ui->ren, tl, ui->thumbLeafBtn.x, ui->thumbLeafBtn.y, tw, th); SDL_DestroyTexture(tl);} 
 		if(ta){SDL_QueryTexture(ta, NULL, NULL, &tw, &th); uiDrawText(ui->ren, ta, ui->thumbAllBtn.x, ui->thumbAllBtn.y, tw, th); SDL_DestroyTexture(ta);} 
@@ -2184,7 +2416,7 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 		uiDrawCircleOutline(ui->ren, rr.x + 5, rr.y + 5, 5, g);
 		if(ui->thumbMode == UiThumbAll){uiDrawCircleFill(ui->ren, rr.x + 5, rr.y + 5, 2, g);}
 
-		char s2[64]; snprintf(s2, sizeof(s2), "name bg");
+		char s2[64]; snprintf(s2, sizeof(s2), "folder name background");
 		SDL_Texture *t2 = uiMakeText(ui->ren, ui->font, s2, g, &tw, &th);
 		if(t2){uiDrawText(ui->ren, t2, ui->nameBgToggle.x, ui->nameBgToggle.y, tw, th); SDL_DestroyTexture(t2);} 
 		cb.y = ui->nameBgToggle.y + 4;
@@ -2202,6 +2434,29 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 		cb.y = ui->copyMovedPrimToggle.y + 4;
 		uiDrawRect(ui->ren, cb, g);
 		if(ui->copyMovedPrimary){uiDrawFill(ui->ren, uiInset(cb, 2), g);}
+
+		// hr separators
+		SDL_SetRenderDrawColor(ui->ren, g.r, g.g, g.b, g.a);
+		SDL_RenderDrawLine(ui->ren, ui->settingsPanel.x + 6, ui->thumbNoneBtn.y - 6, ui->settingsPanel.x + ui->settingsPanel.w - 6, ui->thumbNoneBtn.y - 6);
+		SDL_RenderDrawLine(ui->ren, ui->settingsPanel.x + 6, ui->nameBgToggle.y - 6, ui->settingsPanel.x + ui->settingsPanel.w - 6, ui->nameBgToggle.y - 6);
+		SDL_RenderDrawLine(ui->ren, ui->settingsPanel.x + 6, ui->copyMovedClipToggle.y - 6, ui->settingsPanel.x + ui->settingsPanel.w - 6, ui->copyMovedClipToggle.y - 6);
+		int licHdrY = (ui->licItemCount > 0) ? (ui->licItem[0].y - ui->fontH - 4) : (ui->settingsPanel.y + ui->settingsPanel.h - ui->fontH - 10);
+
+		// Licences section (greyed)
+		Rgba gr = (Rgba){120,120,120,255};
+		SDL_Texture *lh = uiMakeText(ui->ren, ui->font, "licences:", gr, &tw, &th);
+		if(lh){uiDrawText(ui->ren, lh, ui->settingsPanel.x + 10, licHdrY, tw, th); SDL_DestroyTexture(lh);} 
+		static const char *licTxt[] = {
+			"TreeDirDrop 1.0.0, GPL-3.0-or-later",
+			"SDL2, zlib license",
+			"SDL_ttf, zlib license",
+			"libpng, libpng license",
+			"Oldschool PC Font Pack (Mx437 EverexME 5x8)",
+			"Creative Commons Attribution-ShareAlike 4.0"
+		};
+		for(int i=0;i<ui->licItemCount && i < (int)(sizeof(licTxt)/sizeof(licTxt[0]));i++){
+			uiDrawWrappedText(ui->ren, ui->font, licTxt[i], gr, ui->licItem[i], ui->fontH, 1);
+		}
 	}
 
 	
@@ -2209,6 +2464,7 @@ void uiRender(UiState *ui, FolderTree *t, int scanning, uint64_t foldersSeen){
 if(ui->sidebarMode == 2){
 	uiDrawFill(ui->ren, ui->settingsPanel, (Rgba){0,0,0,255});
 	uiDrawRect(ui->ren, ui->settingsPanel, g);
+	if(uiPtInRect(ui->favAddBtn, mx, my)){uiTipSet(&tip, 0x3001, ui->favAddBtn, "Add Favorite", "Add current folder");}
 
 	int cardH = ui->favItem[0].h;
 	int vis = ui->favCount;
@@ -2222,6 +2478,15 @@ if(ui->sidebarMode == 2){
 	for(int i=0;i<vis;i++){
 		Rect row = ui->favItem[i];
 		Rect thumb = ui->favThumb[i];
+		if(uiPtInRect(ui->favCloneBtn[i], mx, my)){uiTipSet(&tip, 0x3000u + (uint32_t)i*8u + 1u, ui->favCloneBtn[i], "Open in New Window", "");}
+		if(uiPtInRect(ui->favUp[i], mx, my)){uiTipSet(&tip, 0x3000u + (uint32_t)i*8u + 2u, ui->favUp[i], "Move Up", "");}
+		if(uiPtInRect(ui->favDown[i], mx, my)){uiTipSet(&tip, 0x3000u + (uint32_t)i*8u + 3u, ui->favDown[i], "Move Down", "");}
+		if(uiPtInRect(ui->favDel[i], mx, my)){uiTipSet(&tip, 0x3000u + (uint32_t)i*8u + 4u, ui->favDel[i], "Remove Favorite", "");}
+		if(uiPtInRect(thumb, mx, my)){
+			const char *bn = uiBasename(ui->favorites[i]);
+			const char *nm = (bn && bn[0]) ? bn : ui->favorites[i];
+			uiTipSet(&tip, 0x3000u + (uint32_t)i*8u + 5u, thumb, nm, ui->favorites[i]);
+		}
 
 		// hr separators
 		uiDrawFill(ui->ren, (Rect){ row.x, row.y - 1, row.w, 1 }, gDim);
@@ -2244,6 +2509,7 @@ if(ui->sidebarMode == 2){
 
 		// right side: clone button + name line + buttons, then path line
 		int hotCloneBtn = uiPtInRect(ui->favCloneBtn[i], mx, my);
+		if(hotCloneBtn){uiTipSet(&tip, 0x3100u + (uint32_t)i*10u + 1u, ui->favCloneBtn[i], "Open in New Window", "");}
 		uiDrawBtnGreen(ui->ren, ui->favCloneBtn[i], hotCloneBtn, g);
 		uiDrawIconTint(ui->ren, ui->icoClone, uiInset(ui->favCloneBtn[i], 3), g);
 		int textX = ui->favCloneBtn[i].x + ui->favCloneBtn[i].w + 6;
@@ -2267,6 +2533,9 @@ if(ui->sidebarMode == 2){
 		int hotUpBtn = uiPtInRect(ui->favUp[i], mx, my);
 		int hotDownBtn = uiPtInRect(ui->favDown[i], mx, my);
 		int hotDelBtn = uiPtInRect(ui->favDel[i], mx, my);
+		if(hotUpBtn){uiTipSet(&tip, 0x3100u + (uint32_t)i*10u + 2u, ui->favUp[i], "Move Favorite Up", "");}
+		if(hotDownBtn){uiTipSet(&tip, 0x3100u + (uint32_t)i*10u + 3u, ui->favDown[i], "Move Favorite Down", "");}
+		if(hotDelBtn){uiTipSet(&tip, 0x3100u + (uint32_t)i*10u + 4u, ui->favDel[i], "Remove Favorite", "");}
 		uiDrawBtnGreen(ui->ren, ui->favUp[i], hotUpBtn && canUp, canUp ? g : gDim);
 		uiDrawBtnGreen(ui->ren, ui->favDown[i], hotDownBtn && canDown, canDown ? g : gDim);
 		uiDrawBtnGreen(ui->ren, ui->favDel[i], hotDelBtn, g);
@@ -2274,10 +2543,17 @@ if(ui->sidebarMode == 2){
 		uiDrawIconTint(ui->ren, ui->icoDownSmall, uiInset(ui->favDown[i], 3), canDown ? g : gDim);
 		uiDrawIconTint(ui->ren, ui->icoFavRm, uiInset(ui->favDel[i], 3), g);
 
+		// thumb tile tooltip (path is the useful part)
+		if(uiPtInRect(thumb, mx, my)){
+			uint32_t nid = 0x40000000u ^ (uint32_t)(i * 2654435761u);
+			uiTipSet(&tip, nid, thumb, "Open Favorite", ui->favorites[i]);
+		}
+
 		uiClipPop(ui->ren, &prevClip, clipEnabled);
 	}
 
 // add button
+	if(uiPtInRect(ui->favAddBtn, mx, my)){uiTipSet(&tip, 0x3FF1, ui->favAddBtn, "Add Favorite", "Add current root");}
 	uiDrawFill(ui->ren, ui->favAddBtn, (Rgba){0,0,0,255});
 	uiDrawRect(ui->ren, ui->favAddBtn, g);
 	SDL_Texture *ta = uiMakeText(ui->ren, ui->font, "+ add this folder", (Rgba){255,255,255,255}, &tw, &th);
@@ -2291,6 +2567,12 @@ if(ui->sidebarMode == 2){
 	uiDrawFill(ui->ren, main, (Rgba){16,16,16,255});
 	if(t && t->root){
 		for(int i=0;i<t->root->childCount;i++){uiRenderNode(ui, t->root->children[i]);}
+	}
+	if(ui->hovered && uiPtInRect(ui->hovered->rect, mx, my)){
+		uint32_t nid = (uint32_t)(((uintptr_t)ui->hovered) >> 4);
+		const char *nm = (ui->hovered->name && ui->hovered->name[0]) ? ui->hovered->name : uiBasename(ui->hovered->path);
+		if(!nm || !nm[0]){nm = "Folder";}
+		uiTipSet(&tip, 0x50000000u ^ nid, ui->hovered->rect, nm, ui->hovered->path);
 	}
 	Rgba hovCol = ui->draggingExternal ? (Rgba){0,255,0,255} : (Rgba){255,255,255,255};
 	if(ui->ctxOpen && ui->ctxNode){uiDrawOutline(ui->ren, ui->ctxNode->rect, 3, hovCol);}
@@ -2323,10 +2605,26 @@ if(ui->sidebarMode == 2){
 			SDL_Texture *tx = uiMakeText(ui->ren, ui->font, lbl, tc, &tw, &th);
 			if(tx){uiDrawText(ui->ren, tx, r.x + 4, r.y + 2, tw, th); SDL_DestroyTexture(tx);} 
 		}
+		if(ui->ctxHover >= 0 && ui->ctxHover < ui->ctxCount){
+			Rect r = ui->ctxItem[ui->ctxHover];
+			int tt = ui->ctxType[ui->ctxHover];
+			int aux = ui->ctxAux[ui->ctxHover];
+			const char *lbl = "";
+			if(tt == 1){lbl = "Open Terminal";}
+			else if(tt == 2){lbl = "Open File Manager";}
+			else if(tt == 6){lbl = "Open in New Window";}
+			else if(tt == 3){lbl = "Copy Path";}
+			else if(tt == 4){lbl = "New Folder";}
+			else if(tt == 5){lbl = "Remove Folder";}
+			else if(tt == 20){lbl = "Remove Favorite";}
+			else if(tt == 10){ if(aux >= 0 && aux < ui->actionCount){lbl = ui->actions[aux].label;} }
+			if(lbl && lbl[0]){uiTipSet(&tip, 0x60000000u + (uint32_t)ui->ctxHover, r, lbl, "");}
+		}
 	}
 
 	// mkdir modal
 	if(ui->mkdirOpen){
+		if(uiPtInRect(ui->mkdirField, mx, my)){uiTipSet(&tip, 0x70000001u, ui->mkdirField, "New Folder Name", "");}
 		uiDrawFill(ui->ren, ui->mkdirPanel, (Rgba){25,25,25,255});
 		uiDrawRect(ui->ren, ui->mkdirPanel, (Rgba){0,0,0,255});
 		SDL_Texture *a = uiMakeText(ui->ren, ui->font, "new folder name", (Rgba){255,255,255,255}, &tw, &th);
@@ -2348,6 +2646,9 @@ if(ui->sidebarMode == 2){
 	if(ui->bottomRightTex){
 		uiDrawText(ui->ren, ui->bottomRightTex, ui->winW - ui->bottomRightW - 6, ui->winH - ui->bottomH + 3, ui->bottomRightW, ui->bottomRightH);
 	}
+
+	uiTipSyncState(ui, &tip, now);
+	uiTipRender(ui, now, mx, my);
 
 	SDL_RenderPresent(ui->ren);
 }
